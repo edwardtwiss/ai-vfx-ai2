@@ -358,7 +358,8 @@ class Models:
                 continue
             family = next((label for prefix, label in FAMILIES if mid.startswith(prefix)), None)
             arch = m.get("architecture") or {}
-            vision = "image" in (arch.get("input_modalities") or [])
+            # Vision = reads images and answers in text (excludes image-generation models).
+            vision = "image" in (arch.get("input_modalities") or []) and "image" not in (arch.get("output_modalities") or [])
             out.append({"id": "openrouter:" + mid, "name": m.get("name") or mid, "provider": "openrouter",
                         "family": family, "created": int(m.get("created") or 0),
                         "context": int(m.get("context_length") or 0),
@@ -409,9 +410,9 @@ class Models:
         if v and self.supports_images(v):
             return v
         entries = self.openrouter_list()
-        for m in entries:
-            if m.get("vision") and m.get("featured"):
-                return m["id"]
+        featured = [m for m in entries if m.get("vision") and m.get("featured")]
+        if featured:  # cheapest featured vision model keeps image questions inexpensive
+            return min(featured, key=lambda m: (m.get("usd_per_m_in") or 0) + (m.get("usd_per_m_out") or 0))["id"]
         for m in entries:
             if m.get("vision"):
                 return m["id"]

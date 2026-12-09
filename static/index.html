@@ -251,7 +251,7 @@ async function send(text,picsOverride){
     await waitForReply(S.conv.id)}
   catch(e){
     if(e.body&&e.body.code==='model_cannot_see_images'){
-      S.conv.messages.pop();S.busy=false;$('#send').disabled=false;renderMsgs();
+      S.conv.messages.pop();S.busy=false;$('#send').disabled=false;status('');renderMsgs();
       showSwitchBar(e.body.suggested_model,text,imgs);return}
     status(e.message);S.busy=false;$('#send').disabled=false;renderMsgs()}}
 // The reply is worked out on GEM12; poll while this page is open. If the phone is locked the

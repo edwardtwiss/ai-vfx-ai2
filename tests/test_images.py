@@ -174,3 +174,25 @@ class ImageTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class VisionChoiceTest(unittest.TestCase):
+    def test_vision_excludes_image_generators_and_default_is_cheapest_featured(self):
+        m = ai2.Models()
+        raw = [
+            {"id": "google/gemini-image-gen", "name": "Image gen", "created": 3, "pricing": {"prompt": "0.000001", "completion": "0.00003"},
+             "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["image", "text"]}},
+            {"id": "openai/gpt-big", "name": "Big", "created": 2, "pricing": {"prompt": "0.00001", "completion": "0.00004"},
+             "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["text"]}},
+            {"id": "openai/gpt-mini", "name": "Mini", "created": 1, "pricing": {"prompt": "0.0000002", "completion": "0.0000008"},
+             "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["text"]}},
+        ]
+        orig = ai2.http_json
+        ai2.http_json = lambda *a, **k: {"data": raw}
+        try:
+            self.assertFalse(m.supports_images("openrouter:google/gemini-image-gen"))
+            self.assertTrue(m.supports_images("openrouter:openai/gpt-big"))
+            self.assertEqual(m.default_vision_model({"vision_default_model": ""}), "openrouter:openai/gpt-mini")
+            self.assertEqual(m.default_vision_model({"vision_default_model": "openrouter:openai/gpt-big"}), "openrouter:openai/gpt-big")
+        finally:
+            ai2.http_json = orig
