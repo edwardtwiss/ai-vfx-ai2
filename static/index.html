@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
+<title>GEM12 AI2</title>
+<link rel="manifest" href="manifest.webmanifest"><link rel="apple-touch-icon" href="icon-180.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="AI2">
+<meta name="theme-color" content="#0f141b">
+<style>
+:root{--bg:#f5f6f8;--panel:#fff;--ink:#14181f;--muted:#5f6b7a;--edge:#d9dee5;--accent:#2563eb;--accent-ink:#fff;--me:#e3ecfd;--warn:#b45309;--err:#b91c1c;--speak:#047857}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#0f141b;--panel:#18202b;--ink:#e8edf5;--muted:#93a1b3;--edge:#2c3746;--accent:#4f8cff;--accent-ink:#fff;--me:#1d2d4a;--warn:#f59e0b;--err:#f87171;--speak:#34d399}}
+:root[data-theme="dark"]{--bg:#0f141b;--panel:#18202b;--ink:#e8edf5;--muted:#93a1b3;--edge:#2c3746;--accent:#4f8cff;--accent-ink:#fff;--me:#1d2d4a;--warn:#f59e0b;--err:#f87171;--speak:#34d399}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,-apple-system,Segoe UI,sans-serif;display:flex;flex-direction:column;height:100dvh;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+button,select,textarea{font:inherit;color:inherit}
+button{background:var(--panel);border:1px solid var(--edge);border-radius:10px;padding:8px 12px;cursor:pointer}
+button.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
+button:disabled{opacity:.5}
+header{display:flex;gap:8px;align-items:center;padding:10px 16px;border-bottom:1px solid var(--edge);background:var(--panel)}
+header h1{font-size:17px;margin:0;flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer}
+header h1 small{display:block;font-size:12px;font-weight:400;color:var(--muted)}
+.modelbar{display:flex;gap:8px;align-items:center;padding:8px 16px;border-bottom:1px solid var(--edge);background:var(--panel)}
+.modelbar select{flex:1;min-width:0;padding:8px;border-radius:10px;border:1px solid var(--edge);background:var(--bg)}
+#price{font-size:12px;color:var(--muted);white-space:nowrap}
+main{flex:1;overflow-y:auto;padding:12px 16px;display:flex;flex-direction:column;gap:10px}
+.msg{max-width:88%;padding:10px 12px;border-radius:14px;background:var(--panel);border:1px solid var(--edge);white-space:pre-wrap;overflow-wrap:anywhere}
+.msg.user{align-self:flex-end;background:var(--me);border-color:transparent}
+.msg.error{border-color:var(--err);color:var(--err)}
+.msg .meta{display:flex;gap:10px;align-items:center;margin-top:6px;font-size:12px;color:var(--muted)}
+.msg .meta button{padding:2px 8px;font-size:12px;border-radius:8px}
+.speakline{margin-top:8px;padding:6px 8px;border-left:3px solid var(--speak);color:var(--speak);font-size:14px}
+.empty{margin:auto;text-align:center;color:var(--muted);max-width:320px}
+.thinking{align-self:flex-start;color:var(--muted);font-size:14px}
+footer{border-top:1px solid var(--edge);background:var(--panel);padding:8px 16px 10px}
+.composer{display:flex;gap:8px;align-items:flex-end}
+textarea{flex:1;min-width:0;resize:none;max-height:40vh;padding:10px 12px;border-radius:14px;border:1px solid var(--edge);background:var(--bg)}
+#mic{width:52px;height:46px;border-radius:14px;font-size:20px;padding:0}
+#mic.on{background:var(--err);border-color:var(--err);color:#fff}
+#send{height:46px}
+.opts{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-top:8px;font-size:13px;color:var(--muted)}
+.seg{display:inline-flex;border:1px solid var(--edge);border-radius:10px;overflow:hidden}
+.seg button{border:0;border-radius:0;padding:4px 10px;font-size:13px;background:transparent}
+.seg button[aria-pressed="true"]{background:var(--accent);color:var(--accent-ink)}
+#status{min-height:1em}
+dialog{border:1px solid var(--edge);border-radius:16px;background:var(--panel);color:var(--ink);width:min(520px,calc(100vw - 32px));max-height:80dvh;padding:16px}
+dialog::backdrop{background:#0008}
+.conv{display:flex;gap:8px;align-items:center;padding:8px 0;border-bottom:1px solid var(--edge)}
+.conv button.open{flex:1;text-align:left;border:0;background:transparent;padding:4px 0}
+.conv small{display:block;color:var(--muted)}
+.banner{display:flex;gap:8px;padding:10px 16px;background:var(--panel);border-bottom:1px solid var(--edge)}
+.banner[hidden]{display:none}
+.banner .primary{flex:1;height:56px;font-size:18px}
+.hint{font-size:14px;color:var(--muted)}
+dialog h3{font-size:15px;margin:16px 0 4px}
+dialog select{padding:6px;border-radius:8px;border:1px solid var(--edge);background:var(--bg)}
+</style></head>
+<body>
+<header>
+  <h1 id="title" title="Conversations">AI2<small id="sub">Connecting…</small></h1>
+  <button id="settingsBtn" aria-label="Settings">⚙</button>
+  <button id="list" aria-label="Conversations">Chats</button>
+  <button id="new" class="primary">New</button>
+</header>
+<div class="modelbar">
+  <select id="model" aria-label="Model"></select>
+  <span id="price"></span>
+</div>
+<div id="readBanner" class="banner" hidden><button id="readNow" class="primary">▶ Read the reply</button><button id="readDismiss">Close</button></div>
+<main id="msgs" aria-live="polite"></main>
+<footer>
+  <form class="composer" id="form">
+    <button type="button" id="mic" aria-label="Dictate">🎤</button>
+    <textarea id="text" rows="1" placeholder="Ask or dictate…" enterkeyhint="send"></textarea>
+    <button id="send" class="primary" type="submit">Send</button>
+  </form>
+  <div class="opts">
+    <span>Read aloud <span class="seg" id="speakMode"><button type="button" data-v="off">Off</button><button type="button" data-v="important">Important</button><button type="button" data-v="all">All</button></span></span>
+    <label><input type="checkbox" id="autoSend"> Send when I stop talking</label>
+  </div>
+  <div class="opts">
+    <label title="Read-only status tools and a task queue that still requires approval in the gateway"><input type="checkbox" id="orchestration"> Allow gateway tools (status and approval-gated tasks)</label>
+    <span id="orchestrationStatus">Checking local gateway…</span>
+    <a href="/ai/" target="_blank" rel="noopener">Open task approvals</a>
+  </div>
+  <div class="opts" id="status"></div>
+</footer>
+<dialog id="settings"><div style="display:flex;justify-content:space-between;align-items:center"><strong>Settings</strong><button id="closeSettings">Close</button></div>
+  <h3>Notifications</h3>
+  <p class="hint" id="pushHint"></p>
+  <div class="opts"><button id="pushOn" class="primary">Turn on notifications</button><button id="pushOff">Turn off</button><button id="pushTest">Send a test</button></div>
+  <div class="opts"><label for="pushMode">Notify me for</label><select id="pushMode"><option value="all">every reply</option><option value="important">important replies only</option></select></div>
+  <p class="hint" id="pushStatus"></p>
+  <h3>Listening on a headset</h3>
+  <p class="hint">Tap a notification and AI2 opens on that reply and reads it aloud (or shows a big ▶ button if iPhone blocks that). To hear notifications without touching the phone, try iPhone Settings → Notifications → Announce Notifications. Siri then reads them on AirPods, Beats and some other headphones.</p>
+</dialog>
+<dialog id="convs"><div style="display:flex;justify-content:space-between;align-items:center"><strong>Conversations</strong><button id="closeConvs">Close</button></div><div id="convList"></div></dialog>
+<script>
+const $=s=>document.querySelector(s);
+const S={convs:[],conv:null,models:[],status:null,busy:false,orchestrationStatus:null};
+const pref={get(k,d){try{return localStorage.getItem('ai2.'+k)??d}catch{return d}},set(k,v){try{localStorage.setItem('ai2.'+k,v)}catch{}}};
+function el(tag,text,cls){const n=document.createElement(tag);if(text!=null)n.textContent=text;if(cls)n.className=cls;return n}
+function status(t){$('#status').textContent=t||''}
+async function api(path,method='GET',body){
+  const o={method,headers:{'X-AI2-Request':'1'}};
+  if(body!==undefined){o.headers['Content-Type']='application/json';o.body=JSON.stringify(body)}
+  const r=await fetch('api/'+path,o);const j=await r.json().catch(()=>({error:'Unexpected response ('+r.status+')'}));
+  if(!r.ok)throw Error(j.error||('HTTP '+r.status));return j}
+
+/* ---------- models ---------- */
+function money(m){if(m.provider==='deepseek')return 'billed by DeepSeek';if(m.usd_per_m_in==null)return '';
+  if(!m.usd_per_m_in&&!m.usd_per_m_out)return 'free';return `$${m.usd_per_m_in}/$${m.usd_per_m_out} per M tokens`}
+function renderModels(){
+  const sel=$('#model');sel.replaceChildren();
+  const groups=[['DeepSeek direct',S.models.filter(m=>m.provider==='deepseek')],
+    ['Featured (newest per family)',S.models.filter(m=>m.featured)],
+    ['All OpenRouter models',S.models.filter(m=>m.provider==='openrouter').slice().sort((a,b)=>a.name.localeCompare(b.name))]];
+  for(const [label,list] of groups){if(!list.length)continue;const g=document.createElement('optgroup');g.label=label;
+    for(const m of list){const o=el('option',m.name);o.value=m.id;g.append(o)}sel.append(g)}
+  if(!S.models.length){const o=el('option','No API key set yet: run Set-AIKeys.ps1 on GEM12');o.value='';sel.append(o)}
+  const want=S.conv?.model||S.status?.default_model;if(want&&[...sel.options].some(o=>o.value===want))sel.value=want;showPrice()}
+function showPrice(){const m=S.models.find(x=>x.id===$('#model').value);$('#price').textContent=m?money(m):''}
+$('#model').onchange=async()=>{showPrice();if(S.conv){try{S.conv=await api(`conversations/${S.conv.id}/model`,'POST',{model:$('#model').value});renderSub()}catch(e){status(e.message)}}};
+
+/* ---------- conversations ---------- */
+function renderSub(){const spent=S.status?`today $${(S.status.spend_today_usd||0).toFixed(3)} of $${Number(S.status.openrouter_daily_usd_limit).toFixed(2)} OpenRouter`:'';
+  $('#title').firstChild.textContent=S.conv?S.conv.title:'AI2';$('#sub').textContent=spent}
+function renderMsgs(){
+  const box=$('#msgs');box.replaceChildren();
+  if(!S.conv||!S.conv.messages.length){const e=el('div',null,'empty');e.append(el('p','Talk to DeepSeek or any OpenRouter model.'),el('p','Tap 🎤 to dictate. Important replies are read aloud.'));box.append(e);return}
+  for(const m of S.conv.messages){
+    const d=el('div',m.content,'msg '+m.role);
+    if(m.speak)d.append(el('div','🔊 '+m.speak,'speakline'));
+    if(m.role!=='user'){const meta=el('div',null,'meta');
+      meta.append(el('span',(m.model||'').replace(/^(deepseek|openrouter):/,'')));
+      if(m.cost_usd!=null)meta.append(el('span','$'+Number(m.cost_usd).toFixed(4)));
+      else if(m.completion_tokens)meta.append(el('span',(m.prompt_tokens+m.completion_tokens)+' tokens'));
+      if(m.role==='assistant'){const b=el('button','Read');b.type='button';b.onclick=()=>say(m.content);meta.append(b)}
+      d.append(meta)}
+    box.append(d)}
+  if(S.busy)box.append(el('div','Thinking…','thinking'));
+  box.scrollTop=box.scrollHeight}
+async function openConv(id){S.conv=await api('conversations/'+id);pref.set('conv',id);$('#orchestration').checked=!!S.conv.orchestration_enabled;renderModels();renderSub();renderMsgs()}
+async function newConv(){S.conv=await api('conversations','POST',{model:$('#model').value||undefined});pref.set('conv',S.conv.id);$('#orchestration').checked=!!S.conv.orchestration_enabled;renderSub();renderMsgs();$('#text').focus()}
+$('#new').onclick=()=>newConv().catch(e=>status(e.message));
+async function showList(){const {conversations}=await api('conversations');const box=$('#convList');box.replaceChildren();
+  if(!conversations.length)box.append(el('p','No conversations yet.','empty'));
+  for(const c of conversations){const row=el('div',null,'conv');const b=el('button',null,'open');b.append(el('span',c.title),el('small',new Date(c.updated_at).toLocaleString()+' · '+c.model.replace(/^(deepseek|openrouter):/,'')));
+    b.onclick=async()=>{$('#convs').close();await openConv(c.id)};
+    const del=el('button','Delete');del.onclick=async()=>{if(!confirm('Delete "'+c.title+'"?'))return;await api(`conversations/${c.id}/delete`,'POST',{});if(S.conv?.id===c.id){S.conv=null;renderMsgs();renderSub()}showList()};
+    row.append(b,del);box.append(row)}
+  $('#convs').showModal()}
+$('#list').onclick=$('#title').onclick=()=>showList().catch(e=>status(e.message));
+$('#closeConvs').onclick=()=>$('#convs').close();
+$('#orchestration').onchange=async e=>{const enabled=e.target.checked;try{if(!S.conv)await newConv();S.conv=await api(`conversations/${S.conv.id}/orchestration`,'POST',{enabled});$('#orchestration').checked=!!S.conv.orchestration_enabled}
+  catch(err){e.target.checked=!enabled;status('Could not update gateway tools: '+err.message)}};
+
+/* ---------- send ---------- */
+const spoken=new Set();
+async function send(){
+  const text=$('#text').value.trim();if(!text||S.busy)return;
+  try{if(!S.conv)await newConv();
+    S.conv.messages.push({role:'user',content:text});$('#text').value='';grow();S.busy=true;$('#send').disabled=true;renderMsgs();
+    status('Sent. You can lock the phone: a notification arrives when the reply is ready.');
+    S.conv=await api(`conversations/${S.conv.id}/messages`,'POST',{content:text});
+    await waitForReply(S.conv.id)}
+  catch(e){status(e.message);S.busy=false;$('#send').disabled=false;renderMsgs()}}
+// The reply is worked out on GEM12; poll while this page is open. If the phone is locked the
+// notification takes over, and the poll resumes when the page is visible again.
+async function waitForReply(id){
+  S.busy=true;$('#send').disabled=true;renderMsgs();
+  while(S.conv?.id===id&&S.conv.pending){
+    await new Promise(r=>setTimeout(r,document.hidden?10000:1500));
+    try{S.conv=await api('conversations/'+id)}catch(e){status(e.message)}}
+  S.busy=false;$('#send').disabled=false;status('');renderSub();renderMsgs();
+  const m=S.conv?.messages.at(-1);
+  if(m&&!document.hidden)autoSpeak(m);
+  try{S.status=await api('status');renderSub()}catch{}}
+function autoSpeak(m){if(spoken.has(m.id))return;spoken.add(m.id);const mode=pref.get('speak','important');
+  if(m.role==='assistant'&&(mode==='all'||(mode==='important'&&m.speak)))say(mode==='all'?m.content:m.speak);
+  if(m.role==='error'&&mode!=='off')say('The request failed.')}
+
+/* ---------- opened from a notification ---------- */
+async function openFromLink(href){
+  const u=new URL(href,location.href),c=u.searchParams.get('c'),read=Number(u.searchParams.get('read'));
+  history.replaceState(null,'',location.pathname);
+  if(!c)return;await openConv(c);
+  const m=S.conv?.messages.find(x=>x.id===read);if(!m)return;
+  spoken.add(m.id);const text=m.role==='error'?'The request failed. '+m.content:m.content;
+  $('#readNow').onclick=()=>{say(text);$('#readBanner').hidden=true};$('#readDismiss').onclick=()=>{$('#readBanner').hidden=true;window.speechSynthesis?.cancel()};
+  $('#readBanner').hidden=false;
+  say(text)} // iPhone may block this until a tap; the big button covers that
+navigator.serviceWorker?.addEventListener('message',e=>{if(e.data?.open)openFromLink(e.data.open).catch(err=>status(err.message))});
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&S.conv&&!S.busy)api('conversations/'+S.conv.id).then(c=>{S.conv=c;renderMsgs();if(c.pending)waitForReply(c.id)}).catch(()=>{})});
+
+/* ---------- notifications ---------- */
+const standalone=matchMedia('(display-mode: standalone)').matches||navigator.standalone;
+let swReg=null;
+function urlB64(s){const p='='.repeat((4-s.length%4)%4),b=atob((s+p).replace(/-/g,'+').replace(/_/g,'/'));return Uint8Array.from(b,c=>c.charCodeAt(0))}
+async function pushState(){
+  const hint=$('#pushHint');
+  if(!('serviceWorker'in navigator)||!('PushManager'in window)){hint.textContent=standalone?'This browser does not support notifications.':'On iPhone, notifications only work in the Home Screen app: in Safari choose Share → Add to Home Screen, then open AI2 from there.';$('#pushOn').disabled=$('#pushTest').disabled=true;return}
+  const sub=await swReg?.pushManager.getSubscription();
+  hint.textContent=sub?'Notifications are on for this device.':(Notification.permission==='denied'?'Notifications are blocked: allow them in iPhone Settings → Notifications → AI2.':'Notifications are off for this device.');
+  $('#pushOff').disabled=!sub;$('#pushTest').disabled=!sub;$('#pushMode').value=pref.get('pushMode','all')}
+async function pushOn(){
+  try{const perm=await Notification.requestPermission();if(perm!=='granted')throw Error('Permission was not granted.');
+    const {public_key}=await api('push/key');
+    const sub=(await swReg.pushManager.getSubscription())||await swReg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:urlB64(public_key)});
+    await api('push/subscribe','POST',{subscription:sub.toJSON(),mode:$('#pushMode').value});$('#pushStatus').textContent='Done.'}
+  catch(e){$('#pushStatus').textContent=e.message}
+  pushState()}
+$('#pushOn').onclick=pushOn;
+$('#pushOff').onclick=async()=>{const sub=await swReg?.pushManager.getSubscription();if(sub){await api('push/unsubscribe','POST',{endpoint:sub.endpoint}).catch(()=>{});await sub.unsubscribe()}pushState()};
+$('#pushTest').onclick=async()=>{try{const r=await api('push/test','POST',{});$('#pushStatus').textContent=r.sent?`Sent to ${r.sent} device(s). Lock the phone to see it.`:`Not sent${r.error?' ('+r.error+')':''}.`}catch(e){$('#pushStatus').textContent=e.message}};
+$('#pushMode').onchange=async e=>{pref.set('pushMode',e.target.value);const sub=await swReg?.pushManager.getSubscription();if(sub)api('push/subscribe','POST',{subscription:sub.toJSON(),mode:e.target.value}).catch(err=>$('#pushStatus').textContent=err.message)};
+$('#settingsBtn').onclick=()=>{pushState();$('#settings').showModal()};$('#closeSettings').onclick=()=>$('#settings').close();
+$('#form').onsubmit=e=>{e.preventDefault();send()};
+$('#text').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey&&!/iPhone|iPad|Android/.test(navigator.userAgent)){e.preventDefault();send()}});
+function grow(){const t=$('#text');t.style.height='auto';t.style.height=Math.min(t.scrollHeight,window.innerHeight*.4)+'px'}
+$('#text').addEventListener('input',grow);
+
+/* ---------- speech out ---------- */
+let unlocked=false;
+document.addEventListener('pointerdown',()=>{if(unlocked||!('speechSynthesis'in window))return;unlocked=true;const u=new SpeechSynthesisUtterance(' ');u.volume=0;speechSynthesis.speak(u)},{capture:true});
+function say(text){if(!('speechSynthesis'in window)){status('This browser cannot read aloud.');return}
+  speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(String(text).replace(/[*#`_>]/g,'').slice(0,1500));u.lang=navigator.language||'en-NZ';speechSynthesis.speak(u)}
+function renderSpeakMode(){const v=pref.get('speak','important');for(const b of $('#speakMode').children)b.setAttribute('aria-pressed',String(b.dataset.v===v))}
+$('#speakMode').onclick=e=>{const v=e.target.dataset?.v;if(!v)return;pref.set('speak',v);renderSpeakMode();if(v==='off')window.speechSynthesis?.cancel()};
+$('#autoSend').checked=pref.get('autoSend','0')==='1';$('#autoSend').onchange=e=>pref.set('autoSend',e.target.checked?'1':'0');
+
+/* ---------- dictation ---------- */
+const Rec=window.SpeechRecognition||window.webkitSpeechRecognition;let rec=null;
+$('#mic').onclick=()=>{
+  if(!Rec){status('Dictation is not available in this browser: tap the text box and use the keyboard microphone.');$('#text').focus();return}
+  if(rec){rec.stop();return}
+  window.speechSynthesis?.cancel();
+  const base=$('#text').value.trim();rec=new Rec();rec.lang=navigator.language||'en-NZ';rec.interimResults=true;rec.continuous=false;
+  let finalText='';
+  rec.onresult=e=>{let interim='';for(let i=e.resultIndex;i<e.results.length;i++){const r=e.results[i];if(r.isFinal)finalText+=r[0].transcript;else interim+=r[0].transcript}
+    $('#text').value=[base,finalText+interim].filter(Boolean).join(' ');grow()};
+  rec.onerror=e=>{status(e.error==='not-allowed'||e.error==='service-not-allowed'?'Microphone blocked: allow it in Settings, or use the keyboard microphone.':'Dictation stopped ('+e.error+').')};
+  rec.onend=()=>{rec=null;$('#mic').classList.remove('on');$('#mic').setAttribute('aria-label','Dictate');
+    if($('#autoSend').checked&&finalText.trim())send()};
+  try{rec.start();$('#mic').classList.add('on');$('#mic').setAttribute('aria-label','Stop dictation');status('Listening…')}catch(e){rec=null;status('Dictation could not start: '+e.message)}};
+
+/* ---------- start ---------- */
+(async()=>{try{renderSpeakMode();
+  if('serviceWorker'in navigator)swReg=await navigator.serviceWorker.register('sw.js').catch(()=>null);
+  S.status=await api('status');renderSub();
+  const m=await api('models');S.models=m.models;renderModels();
+  try{S.orchestrationStatus=await api('orchestration/status');$('#orchestrationStatus').textContent=S.orchestrationStatus.available?`Gateway connected · ${S.orchestrationStatus.tools.length} tools · task approval required`:'Gateway unavailable';}
+  catch{$('#orchestrationStatus').textContent='Gateway unavailable';}
+  if(!m.deepseek&&!m.openrouter)status('No API keys found yet. Run scripts\\Set-AIKeys.ps1 on GEM12, then reload.');
+  if(new URLSearchParams(location.search).has('c'))await openFromLink(location.href);
+  else{const last=pref.get('conv','');if(last){try{await openConv(last)}catch{renderMsgs()}}else renderMsgs()}
+  if(S.conv?.pending)waitForReply(S.conv.id)}
+  catch(e){$('#sub').textContent=e.message;renderMsgs()}})();
+</script>
+</body></html>
