@@ -65,10 +65,22 @@ dialog::backdrop{background:#0008}
 .hint{font-size:14px;color:var(--muted)}
 dialog h3{font-size:15px;margin:16px 0 4px}
 dialog select{padding:6px;border-radius:8px;border:1px solid var(--edge);background:var(--bg)}
+#bell{position:relative}
+#bell b{position:absolute;top:-6px;right:-6px;min-width:20px;height:20px;padding:0 5px;border-radius:10px;background:var(--err);color:#fff;font-size:12px;line-height:20px}
+#bell b:empty{display:none}
+.card{border:1px solid var(--edge);border-radius:12px;padding:10px;margin:10px 0;background:var(--bg)}
+.card .kind{font-size:12px;color:var(--muted)}
+.card pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 0;font:13px/1.4 ui-monospace,Consolas,monospace;max-height:4.2em;overflow:hidden}
+.card pre.open{max-height:none}
+.card .acts{display:flex;gap:8px;margin-top:6px;align-items:center;flex-wrap:wrap}
+.card .acts .note{font-size:13px;color:var(--muted)}
+.warnbar{padding:8px 10px;border:1px solid var(--warn);border-radius:10px;color:var(--warn);font-size:14px}
+.warnbar:empty{display:none}
 </style></head>
 <body>
 <header>
   <h1 id="title" title="Conversations">AI2<small id="sub">Connecting…</small></h1>
+  <button id="bell" aria-label="Approvals and progress">🔔<b id="bellCount"></b></button>
   <button id="settingsBtn" aria-label="Settings">⚙</button>
   <button id="list" aria-label="Conversations">Chats</button>
   <button id="new" class="primary">New</button>
@@ -96,7 +108,6 @@ dialog select{padding:6px;border-radius:8px;border:1px solid var(--edge);backgro
   <div class="opts">
     <label title="Read-only status tools and a task queue that still requires approval in the gateway"><input type="checkbox" id="orchestration"> Allow gateway tools (status and approval-gated tasks)</label>
     <span id="orchestrationStatus">Checking local gateway…</span>
-    <a href="/ai/" target="_blank" rel="noopener">Open task approvals</a>
   </div>
   <div class="opts" id="status"></div>
 </footer>
@@ -106,9 +117,14 @@ dialog select{padding:6px;border-radius:8px;border:1px solid var(--edge);backgro
   <div class="opts"><button id="pushOn" class="primary">Turn on notifications</button><button id="pushOff">Turn off</button><button id="pushTest">Send a test</button></div>
   <div class="opts"><label for="pushMode">Notify me for</label><select id="pushMode"><option value="all">every reply</option><option value="important">important replies only</option></select></div>
   <p class="hint" id="pushStatus"></p>
+  <h3>Reporting level (shared with /ai)</h3>
+  <div class="opts"><select id="reportingLevel"><option value="0">0 · Off</option><option value="1">1 · Critical</option><option value="2">2 · Milestones</option><option value="3">3 · Task status</option></select><span id="levelNote"></span></div>
+  <p class="hint">While AI2 is open, task and Codex status changes at this level show as notifications (turn notifications on above). Approvals are in 🔔.</p>
   <h3>Listening on a headset</h3>
   <p class="hint">Tap a notification and AI2 opens on that reply and reads it aloud (or shows a big ▶ button if iPhone blocks that). To hear notifications without touching the phone, try iPhone Settings → Notifications → Announce Notifications. Siri then reads them on AirPods, Beats and some other headphones.</p>
 </dialog>
+<dialog id="approvals"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><strong>Approvals</strong><span style="display:flex;gap:8px"><button id="speakProgress" type="button">🔊 Speak progress</button><button id="closeApprovals">Close</button></span></div>
+  <div id="gwWarn" class="warnbar"></div><div id="apList"></div></dialog>
 <dialog id="convs"><div style="display:flex;justify-content:space-between;align-items:center"><strong>Conversations</strong><button id="closeConvs">Close</button></div><div id="convList"></div></dialog>
 <script>
 const $=s=>document.querySelector(s);
@@ -257,6 +273,7 @@ function autoSpeak(m){if(spoken.has(m.id))return;spoken.add(m.id);const mode=pre
 async function openFromLink(href){
   const u=new URL(href,location.href),c=u.searchParams.get('c'),read=Number(u.searchParams.get('read'));
   history.replaceState(null,'',location.pathname);
+  if(u.searchParams.has('approvals')){openApprovals();return}
   if(!c)return;await openConv(c);
   const m=S.conv?.messages.find(x=>x.id===read);if(!m)return;
   spoken.add(m.id);const text=m.role==='error'?'The request failed. '+m.content:m.content;
@@ -317,6 +334,77 @@ $('#mic').onclick=()=>{
     if($('#autoSend').checked&&finalText.trim())send()};
   try{rec.start();$('#mic').classList.add('on');$('#mic').setAttribute('aria-label','Stop dictation');status('Listening…')}catch(e){rec=null;status('Dictation could not start: '+e.message)}};
 
+/* ---------- gateway approvals and /ai-style reporting ---------- */
+// Every decision is a human tap forwarded with this browser's own Tailscale identity and dashboard
+// cookie through /api/gw/ (allowlisted); the gateway enforces who may approve and exactly-once.
+const G={ok:null,tasks:[],dispatches:[],native:[],level:2,initialized:false,confirm:{}};
+const gw=(p,m,b)=>api('gw/'+p,m,b);
+const short=id=>String(id).slice(0,8);
+// Copied verbatim from /ai so both apps notify on the same changes.
+const qualifies=s=>G.level===1?['failed','blocked','interrupted'].includes(s):G.level===2?['awaiting_approval','completed','failed','blocked','interrupted'].includes(s):G.level>=3?['awaiting_approval','queued','running','sending','completed','failed','blocked','interrupted'].includes(s):false;
+function pendingItems(){
+  return [...G.native.filter(a=>!a.decision_submitted).map(a=>({kind:'native',id:a.id,title:'Codex command',body:Array.isArray(a.command)?a.command.join(' '):String(a.command||a.reason||'(no command shown)'),cwd:a.cwd,reason:a.reason})),
+    ...G.tasks.filter(t=>t.status==='awaiting_approval').map(t=>({kind:'task',id:t.id,title:`Task ${short(t.id)} · ${t.agent||'codex'}`,body:t.prompt||t.task_type||'',cwd:t.working_directory,at:t.created_at})),
+    ...G.dispatches.filter(d=>d.status==='awaiting_approval').map(d=>({kind:'dispatch',id:d.id,title:`Send to ${d.agent||'Codex'} on ${d.machine||'GEM12'}`,body:d.content||'',at:d.created_at}))]}
+function renderBell(){const n=pendingItems().length;$('#bellCount').textContent=n?String(n):''}
+function renderApprovals(){
+  $('#gwWarn').textContent=G.ok===false?'Gateway unavailable. Retrying every 10 seconds.':'';
+  const box=$('#apList');box.replaceChildren();const items=pendingItems();
+  if(!items.length&&G.ok!==false)box.append(el('p','Nothing waiting for you.','hint'));
+  for(const it of items){const c=el('div',null,'card');
+    c.append(el('div',it.title+(it.at?' · '+new Date(it.at).toLocaleTimeString():''),'kind'));
+    const pre=el('pre',it.body);pre.onclick=()=>pre.classList.toggle('open');c.append(pre);
+    if(it.cwd)c.append(el('div','in '+it.cwd,'kind'));
+    if(it.reason&&it.kind==='native')c.append(el('div',it.reason,'kind'));
+    const acts=el('div',null,'acts'),note=el('span','','note');
+    const allow=el('button','Allow','primary');allow.type='button';
+    allow.onclick=()=>{const k=it.kind+':'+it.id;
+      if(it.kind==='native'&&!G.confirm[k]){G.confirm[k]=1;allow.textContent='Tap again to run';return}
+      decide(it,true,note,acts)};
+    acts.append(allow);
+    if(it.kind!=='dispatch'){const deny=el('button','Deny');deny.type='button';deny.onclick=()=>decide(it,false,note,acts);acts.append(deny)}
+    acts.append(note);c.append(acts);box.append(c)}}
+async function decide(it,yes,note,acts){
+  if(!/^[A-Za-z0-9_.:-]{1,128}$/.test(String(it.id))){note.textContent='This item has an unexpected id: decide it in /ai.';return}
+  for(const b of acts.querySelectorAll('button'))b.disabled=true;note.textContent='Sending…';
+  const path=it.kind==='native'?`api/codex/approvals/${it.id}/decision`:it.kind==='task'?`api/tasks/${it.id}/${yes?'approve':'reject'}`:`api/dispatches/${it.id}/approve`;
+  try{await gw(path,'POST',it.kind==='native'?{decision:yes?'accept':'decline'}:{});note.textContent='Done.';setTimeout(()=>gwPoll(),800)}
+  catch(e){note.textContent=e.status===409?'Already decided.':e.status===503?'Delivery uncertain: check the Codex turn before continuing.':e.status===502?'Gateway unavailable.':e.message;
+    if(e.status!==409)for(const b of acts.querySelectorAll('button'))b.disabled=false}}
+function notice(title,body,tag){
+  if(swReg&&'Notification'in window&&Notification.permission==='granted')swReg.showNotification(title,{body,tag,data:{url:'./?approvals=1'}}).catch(()=>status(title+': '+body));
+  else status(title+': '+body)}
+function reportChanges(){
+  const events=[...G.tasks.map(x=>({id:`task:${x.id}`,status:x.status,label:`Codex task ${short(x.id)}`})),
+    ...G.dispatches.map(x=>({id:`dispatch:${x.id}`,status:x.status,label:`Codex reply ${short(x.id)}`})),
+    ...G.native.filter(a=>!a.decision_submitted).map(a=>({id:`native:${a.id}`,status:'awaiting_approval',label:'Codex command needs approval'}))];
+  let seen={};try{seen=JSON.parse(localStorage.getItem('ai2.seen')||'{}')}catch{}
+  for(const ev of events){if(G.initialized&&qualifies(ev.status)&&seen[ev.id]!==ev.status)notice(`GEM12 · ${ev.status}`,ev.label,ev.id);seen[ev.id]=ev.status}
+  try{localStorage.setItem('ai2.seen',JSON.stringify(seen))}catch{}
+  G.initialized=true}
+function renderLevel(){const sel=$('#reportingLevel');const lv=G.level;
+  if(lv>3){$('#levelNote').textContent=`${lv} (set in /ai; AI2 treats it as 3)`;sel.value='3'}else{$('#levelNote').textContent='';sel.value=String(lv)}}
+async function gwPoll(){
+  const [w,t,n]=await Promise.allSettled([gw('api/workspace'),gw('api/tasks'),gw('api/codex/approvals')]);
+  if(w.status==='rejected'&&t.status==='rejected'){G.ok=false}
+  else{G.ok=true;
+    if(w.status==='fulfilled'){G.dispatches=w.value.dispatches||[];G.level=Number(w.value.reporting_level??2)}
+    if(t.status==='fulfilled')G.tasks=t.value.tasks||[];
+    G.native=n.status==='fulfilled'?(n.value.approvals||[]):G.native;
+    reportChanges()}
+  renderBell();renderLevel();if($('#approvals').open)renderApprovals()}
+let gwTimer=null;
+function gwLoop(){clearTimeout(gwTimer);if(document.hidden)return;gwPoll().catch(()=>{}).finally(()=>{gwTimer=setTimeout(gwLoop,10000)})}
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)gwLoop()});
+function openApprovals(){renderApprovals();if(!$('#approvals').open)$('#approvals').showModal();gwPoll().catch(()=>{})}
+$('#bell').onclick=openApprovals;$('#closeApprovals').onclick=()=>$('#approvals').close();
+$('#reportingLevel').onchange=async e=>{try{const r=await gw('api/preferences/reporting-level','PUT',{level:Number(e.target.value)});G.level=Number(r.reporting_level);renderLevel()}
+  catch(err){$('#levelNote').textContent='Could not save: '+err.message;renderLevel()}};
+$('#speakProgress').onclick=()=>{const all=[...G.tasks,...G.dispatches];const c=s=>all.filter(x=>x.status===s).length;
+  const waiting=pendingItems().length,running=c('running')+c('sending')+c('queued'),failed=c('failed');
+  const done=all.filter(x=>x.status==='completed').sort((a,b)=>String(b.completed_at||b.updated_at||'').localeCompare(String(a.completed_at||a.updated_at||'')))[0];
+  say(G.ok===false?'The gateway is unavailable.':`${waiting} waiting for approval, ${running} running, ${failed} failed.`+(done?` Latest finished: ${done.agent?'task':'Codex reply'} ${short(done.id)}.`:''))};
+
 /* ---------- start ---------- */
 (async()=>{try{renderSpeakMode();
   if('serviceWorker'in navigator)swReg=await navigator.serviceWorker.register('sw.js').catch(()=>null);
@@ -325,8 +413,12 @@ $('#mic').onclick=()=>{
   try{S.orchestrationStatus=await api('orchestration/status');$('#orchestrationStatus').textContent=S.orchestrationStatus.available?`Gateway connected · ${S.orchestrationStatus.tools.length} tools · task approval required`:'Gateway unavailable';}
   catch{$('#orchestrationStatus').textContent='Gateway unavailable';}
   if(!m.deepseek&&!m.openrouter)status('No API keys found yet. Run scripts\\Set-AIKeys.ps1 on GEM12, then reload.');
-  if(new URLSearchParams(location.search).has('c'))await openFromLink(location.href);
-  else{const last=pref.get('conv','');if(last){try{await openConv(last)}catch{renderMsgs()}}else renderMsgs()}
+  gwLoop();
+  const qs=new URLSearchParams(location.search);
+  if(qs.has('c'))await openFromLink(location.href);
+  else{if(qs.has('approvals'))history.replaceState(null,'',location.pathname);
+    const last=pref.get('conv','');if(last){try{await openConv(last)}catch{renderMsgs()}}else renderMsgs()}
+  if(qs.has('approvals'))openApprovals();
   if(S.conv?.pending)waitForReply(S.conv.id)}
   catch(e){$('#sub').textContent=e.message;renderMsgs()}})();
 </script>
