@@ -38,7 +38,17 @@ footer{border-top:1px solid var(--edge);background:var(--panel);padding:8px 16px
 textarea{flex:1;min-width:0;resize:none;max-height:40vh;padding:10px 12px;border-radius:14px;border:1px solid var(--edge);background:var(--bg)}
 #mic{width:52px;height:46px;border-radius:14px;font-size:20px;padding:0}
 #mic.on{background:var(--err);border-color:var(--err);color:#fff}
+#clip{width:52px;height:46px;border-radius:14px;font-size:20px;padding:0}
 #send{height:46px}
+#pics{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+#pics:empty{display:none}
+.thumb{position:relative;width:56px;height:56px;border-radius:10px;overflow:hidden;border:1px solid var(--edge);background:var(--bg);flex:0 0 auto}
+.thumb img{width:100%;height:100%;object-fit:cover;display:block}
+.thumb button{position:absolute;top:0;right:0;width:22px;height:22px;padding:0;border:0;border-radius:0;background:#0009;color:#fff;font-size:14px;line-height:22px}
+#switchBar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px;padding:8px 10px;border:1px solid var(--warn);border-radius:10px;color:var(--warn);font-size:14px}
+#switchBar[hidden]{display:none}
+.msg .atts{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+.msg .atts img{width:96px;height:96px;object-fit:cover;border-radius:10px;border:1px solid var(--edge);background:var(--bg)}
 .opts{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-top:8px;font-size:13px;color:var(--muted)}
 .seg{display:inline-flex;border:1px solid var(--edge);border-radius:10px;overflow:hidden}
 .seg button{border:0;border-radius:0;padding:4px 10px;font-size:13px;background:transparent}
@@ -71,10 +81,14 @@ dialog select{padding:6px;border-radius:8px;border:1px solid var(--edge);backgro
 <main id="msgs" aria-live="polite"></main>
 <footer>
   <form class="composer" id="form">
+    <button type="button" id="clip" aria-label="Attach image">📎</button>
     <button type="button" id="mic" aria-label="Dictate">🎤</button>
     <textarea id="text" rows="1" placeholder="Ask or dictate…" enterkeyhint="send"></textarea>
     <button id="send" class="primary" type="submit">Send</button>
   </form>
+  <div id="pics"></div>
+  <div id="switchBar" hidden></div>
+  <input type="file" id="file" accept="image/*" multiple hidden>
   <div class="opts">
     <span>Read aloud <span class="seg" id="speakMode"><button type="button" data-v="off">Off</button><button type="button" data-v="important">Important</button><button type="button" data-v="all">All</button></span></span>
     <label><input type="checkbox" id="autoSend"> Send when I stop talking</label>
@@ -106,7 +120,8 @@ async function api(path,method='GET',body){
   const o={method,headers:{'X-AI2-Request':'1'}};
   if(body!==undefined){o.headers['Content-Type']='application/json';o.body=JSON.stringify(body)}
   const r=await fetch('api/'+path,o);const j=await r.json().catch(()=>({error:'Unexpected response ('+r.status+')'}));
-  if(!r.ok)throw Error(j.error||('HTTP '+r.status));return j}
+  if(!r.ok){const e=Error(j.error||('HTTP '+r.status));e.status=r.status;e.body=j;throw e}
+  return j}
 
 /* ---------- models ---------- */
 function money(m){if(m.provider==='deepseek')return 'billed by DeepSeek';if(m.usd_per_m_in==null)return '';
@@ -117,7 +132,7 @@ function renderModels(){
     ['Featured (newest per family)',S.models.filter(m=>m.featured)],
     ['All OpenRouter models',S.models.filter(m=>m.provider==='openrouter').slice().sort((a,b)=>a.name.localeCompare(b.name))]];
   for(const [label,list] of groups){if(!list.length)continue;const g=document.createElement('optgroup');g.label=label;
-    for(const m of list){const o=el('option',m.name);o.value=m.id;g.append(o)}sel.append(g)}
+    for(const m of list){const o=el('option',(m.vision?'👁 ':'')+m.name);o.value=m.id;g.append(o)}sel.append(g)}
   if(!S.models.length){const o=el('option','No API key set yet: run Set-AIKeys.ps1 on GEM12');o.value='';sel.append(o)}
   const want=S.conv?.model||S.status?.default_model;if(want&&[...sel.options].some(o=>o.value===want))sel.value=want;showPrice()}
 function showPrice(){const m=S.models.find(x=>x.id===$('#model').value);$('#price').textContent=m?money(m):''}
@@ -138,6 +153,13 @@ function renderMsgs(){
       else if(m.completion_tokens)meta.append(el('span',(m.prompt_tokens+m.completion_tokens)+' tokens'));
       if(m.role==='assistant'){const b=el('button','Read');b.type='button';b.onclick=()=>say(m.content);meta.append(b)}
       d.append(meta)}
+    if(m.attachments&&m.attachments.length){
+      const a=el('div',null,'atts');
+      for(const at of m.attachments){
+        const link=el('a');link.href='api/attachments/'+at.id;link.target='_blank';link.rel='noopener';
+        const im=el('img');im.src='api/attachments/'+at.id;im.alt=at.mime||'image';im.loading='lazy';
+        link.append(im);a.append(link)}
+      d.append(a)}
     box.append(d)}
   if(S.busy)box.append(el('div','Thinking…','thinking'));
   box.scrollTop=box.scrollHeight}
@@ -156,16 +178,66 @@ $('#closeConvs').onclick=()=>$('#convs').close();
 $('#orchestration').onchange=async e=>{const enabled=e.target.checked;try{if(!S.conv)await newConv();S.conv=await api(`conversations/${S.conv.id}/orchestration`,'POST',{enabled});$('#orchestration').checked=!!S.conv.orchestration_enabled}
   catch(err){e.target.checked=!enabled;status('Could not update gateway tools: '+err.message)}};
 
+/* ---------- image attachments ---------- */
+const MAX_EDGE=1600,MAX_PICS=4;const pics=[];
+function blobToB64(blob){return new Promise((res,rej)=>{const r=new FileReader();r.onload=()=>res(String(r.result).split(',')[1]||'');r.onerror=()=>rej(r.error||Error('read failed'));r.readAsDataURL(blob)})}
+async function loadBitmap(file){
+  if('createImageBitmap'in window){try{return await createImageBitmap(file)}catch{}}
+  const url=URL.createObjectURL(file);
+  try{return await new Promise((res,rej)=>{const i=new Image();i.onload=()=>res(i);i.onerror=()=>rej(Error('Could not read image'));i.src=url})}
+  finally{URL.revokeObjectURL(url)}}
+async function shrink(file){
+  const bmp=await loadBitmap(file);
+  const scale=Math.min(1,MAX_EDGE/Math.max(bmp.width,bmp.height));
+  const w=Math.max(1,Math.round(bmp.width*scale)),h=Math.max(1,Math.round(bmp.height*scale));
+  const c=document.createElement('canvas');c.width=w;c.height=h;c.getContext('2d').drawImage(bmp,0,0,w,h);
+  const blob=await new Promise(res=>c.toBlob(res,'image/jpeg',0.85));
+  return {mime:'image/jpeg',base64:await blobToB64(blob)}}
+function renderPics(){
+  const box=$('#pics');box.replaceChildren();
+  for(let i=0;i<pics.length;i++){
+    const t=el('div',null,'thumb');
+    const img=el('img');img.src='data:'+pics[i].mime+';base64,'+pics[i].base64;img.alt='Attachment';
+    const x=el('button','×');x.type='button';x.setAttribute('aria-label','Remove image');x.onclick=()=>{pics.splice(i,1);renderPics();if(!pics.length)hideSwitchBar()};
+    t.append(img,x);box.append(t)}}
+async function addFiles(files){
+  for(const f of files){
+    if(!f||!f.type.startsWith('image/'))continue;
+    if(pics.length>=MAX_PICS){status('At most '+MAX_PICS+' images per message.');return}
+    try{pics.push(await shrink(f));renderPics()}catch(e){status('Could not read image: '+e.message)}}}
+$('#clip').onclick=()=>$('#file').click();
+$('#file').onchange=e=>{addFiles([...e.target.files]);e.target.value=''};
+$('#form').addEventListener('paste',e=>{const fs=[...(e.clipboardData?.items||[])].filter(i=>i.kind==='file'&&i.type.startsWith('image/')).map(i=>i.getAsFile()).filter(Boolean);if(fs.length)addFiles(fs)});
+function shortModel(id){const m=S.models.find(x=>x.id===id);return m?m.name:String(id).replace(/^(deepseek|openrouter):/,'')}
+function hideSwitchBar(){$('#switchBar').hidden=true}
+function showSwitchBar(sm,text,images){
+  const bar=$('#switchBar');
+  if(!sm){bar.replaceChildren(el('span','No vision model is available.'));bar.hidden=false;return}
+  const b=el('button','Switch to '+shortModel(sm));b.type='button';b.className='primary';b.onclick=()=>switchTo(sm,text,images);
+  bar.replaceChildren(el('span',"This model can't see images."),b);bar.hidden=false}
+async function switchTo(sm,text,images){
+  try{S.conv=await api(`conversations/${S.conv.id}/model`,'POST',{model:sm});
+    $('#model').value=sm;showPrice();hideSwitchBar();
+    await send(text,images)}
+  catch(e){status(e.message)}}
+
 /* ---------- send ---------- */
 const spoken=new Set();
-async function send(){
-  const text=$('#text').value.trim();if(!text||S.busy)return;
+async function send(text,picsOverride){
+  text=text??$('#text').value.trim();const imgs=picsOverride??pics.slice();
+  if((!text&&!imgs.length)||S.busy)return;
   try{if(!S.conv)await newConv();
     S.conv.messages.push({role:'user',content:text});$('#text').value='';grow();S.busy=true;$('#send').disabled=true;renderMsgs();
     status('Sent. You can lock the phone: a notification arrives when the reply is ready.');
-    S.conv=await api(`conversations/${S.conv.id}/messages`,'POST',{content:text});
+    const body={content:text};if(imgs.length)body.images=imgs;
+    S.conv=await api(`conversations/${S.conv.id}/messages`,'POST',body);
+    pics.length=0;renderPics();hideSwitchBar();
     await waitForReply(S.conv.id)}
-  catch(e){status(e.message);S.busy=false;$('#send').disabled=false;renderMsgs()}}
+  catch(e){
+    if(e.body&&e.body.code==='model_cannot_see_images'){
+      S.conv.messages.pop();S.busy=false;$('#send').disabled=false;renderMsgs();
+      showSwitchBar(e.body.suggested_model,text,imgs);return}
+    status(e.message);S.busy=false;$('#send').disabled=false;renderMsgs()}}
 // The reply is worked out on GEM12; poll while this page is open. If the phone is locked the
 // notification takes over, and the poll resumes when the page is visible again.
 async function waitForReply(id){
