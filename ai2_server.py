@@ -704,7 +704,7 @@ def make_server(store: Store | None = None, models: Models | None = None, host: 
             self.send_header("Cache-Control", cache if cache is not None else "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; "
-                             "style-src 'self' 'unsafe-inline'; connect-src 'self'; object-src 'none'; "
+                             "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; "
                              "base-uri 'self'; frame-ancestors 'none'")
             self.end_headers()
             self.wfile.write(data)
