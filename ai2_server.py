@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import hmac
 import json
 import os
@@ -47,6 +48,7 @@ DEFAULTS: dict[str, Any] = {
     "dashboard_session_key": r"C:\Farm\control\data\session.key",
     "max_tokens": 2000,
     "history_messages": 30,
+    "vision_default_model": "",
     "openrouter_daily_usd_limit": 2.0,
     "request_timeout_s": 180,
     # VAPID contact sent to the push service (Apple/Google). Generic on purpose.
@@ -81,6 +83,67 @@ MCP_TOOL_ALLOWLIST = {
 MAX_TOOL_ROUNDS = 3
 MAX_TOOL_CALLS = 4
 MAX_TOOL_RESULT_CHARS = 16000
+
+MAX_IMAGES = 4
+MAX_IMAGE_BYTES = 3 * 1024 * 1024
+IMAGE_EXT = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}
+
+
+def _detect_image_mime(data: bytes) -> str | None:
+    """Return the MIME type for a byte string by magic bytes only, or None."""
+    if data[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if data[:4] == b"RIFF" and len(data) >= 12 and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def decode_images(images: Any) -> list[tuple[str, bytes]]:
+    """Decode and validate a message's ``images`` payload.
+
+    Returns a list of ``(mime, bytes)`` where ``mime`` is decided by magic
+    bytes only. Raises ``ValueError`` with a client-safe message on any
+    invalid input.
+    """
+    if not isinstance(images, list):
+        raise ValueError("images must be a list")
+    if len(images) > MAX_IMAGES:
+        raise ValueError(f"at most {MAX_IMAGES} images per message")
+    out: list[tuple[str, bytes]] = []
+    for item in images:
+        if not isinstance(item, dict):
+            raise ValueError("invalid image entry")
+        try:
+            data = base64.b64decode(str(item.get("base64") or ""))
+        except Exception:
+            raise ValueError("invalid image encoding") from None
+        if len(data) > MAX_IMAGE_BYTES:
+            raise ValueError("image too large (max 3 MB)")
+        mime = _detect_image_mime(data)
+        if not mime:
+            raise ValueError("unsupported image format (jpeg, png or webp only)")
+        out.append((mime, data))
+    return out
+
+
+def build_user_content(text: str, images: list[tuple[str, bytes]]) -> str | list[dict]:
+    """Build an OpenAI message ``content`` value.
+
+    Plain text when there are no images; otherwise a list of content parts
+    (a text part when ``text`` is non-empty, then an ``image_url`` part per
+    image as a base64 data URL).
+    """
+    if not images:
+        return text
+    parts: list[dict] = []
+    if text:
+        parts.append({"type": "text", "text": text})
+    for mime, data in images:
+        parts.append({"type": "image_url", "image_url": {
+            "url": "data:" + mime + ";base64," + base64.b64encode(data).decode("ascii")}})
+    return parts
 
 
 def now() -> str:
@@ -126,6 +189,9 @@ class Store:
             CREATE INDEX IF NOT EXISTS messages_conv ON messages(conversation_id, id);
             CREATE TABLE IF NOT EXISTS push_subs(endpoint TEXT PRIMARY KEY, p256dh TEXT NOT NULL, auth TEXT NOT NULL,
                 mode TEXT NOT NULL DEFAULT 'all', created_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS attachments(id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL,
+                message_id INTEGER NOT NULL, mime TEXT NOT NULL, sha256 TEXT NOT NULL, bytes INTEGER NOT NULL,
+                created_at TEXT NOT NULL);
             """)
             cols = {r["name"] for r in db.execute("PRAGMA table_info(conversations)")}
             if "pending" not in cols:
@@ -170,6 +236,11 @@ class Store:
             conv = dict(row)
             conv["messages"] = [dict(r) for r in db.execute(
                 "SELECT * FROM messages WHERE conversation_id=? ORDER BY id", (cid,))]
+            by_msg: dict[int, list[dict]] = {}
+            for r in db.execute("SELECT id, message_id, mime FROM attachments WHERE conversation_id=?", (cid,)):
+                by_msg.setdefault(r["message_id"], []).append({"id": r["id"], "mime": r["mime"]})
+            for m in conv["messages"]:
+                m["attachments"] = by_msg.get(m["id"], [])
             return conv
 
     def create_conversation(self, title: str, model: str) -> dict:
@@ -189,7 +260,37 @@ class Store:
     def delete_conversation(self, cid: str) -> None:
         with self.lock, self._db() as db:
             db.execute("DELETE FROM messages WHERE conversation_id=?", (cid,))
+            db.execute("DELETE FROM attachments WHERE conversation_id=?", (cid,))
             db.execute("DELETE FROM conversations WHERE id=?", (cid,))
+
+    def add_attachment(self, cid: str, message_id: int, mime: str, data: bytes) -> dict:
+        sha = hashlib.sha256(data).hexdigest()
+        ext = IMAGE_EXT.get(mime, "bin")
+        aid, t = str(uuid.uuid4()), now()
+        adir = Path(DATA_DIR) / "attachments" / cid
+        adir.mkdir(parents=True, exist_ok=True)
+        fpath = adir / f"{sha}.{ext}"
+        if not fpath.exists():
+            fpath.write_bytes(data)
+        with self.lock, self._db() as db:
+            db.execute("INSERT INTO attachments(id, conversation_id, message_id, mime, sha256, bytes, created_at) "
+                       "VALUES(?,?,?,?,?,?,?)", (aid, cid, message_id, mime, sha, len(data), t))
+        return {"id": aid, "conversation_id": cid, "message_id": message_id, "mime": mime,
+                "sha256": sha, "bytes": len(data), "created_at": t}
+
+    def attachment(self, aid: str) -> tuple[dict, bytes] | None:
+        with self._db() as db:
+            row = db.execute("SELECT * FROM attachments WHERE id=?", (aid,)).fetchone()
+            if not row:
+                return None
+            meta = dict(row)
+        fpath = Path(DATA_DIR) / "attachments" / meta["conversation_id"] / \
+            f"{meta['sha256']}.{IMAGE_EXT.get(meta['mime'], 'bin')}"
+        try:
+            data = fpath.read_bytes()
+        except OSError:
+            return None
+        return meta, data
 
     def add_message(self, cid: str, role: str, content: str, **extra: Any) -> dict:
         row = {"conversation_id": cid, "role": role, "content": content, "created_at": now(), **extra}
@@ -256,9 +357,12 @@ class Models:
             if pin < 0 or pout < 0:
                 continue
             family = next((label for prefix, label in FAMILIES if mid.startswith(prefix)), None)
+            arch = m.get("architecture") or {}
+            vision = "image" in (arch.get("input_modalities") or [])
             out.append({"id": "openrouter:" + mid, "name": m.get("name") or mid, "provider": "openrouter",
                         "family": family, "created": int(m.get("created") or 0),
                         "context": int(m.get("context_length") or 0),
+                        "vision": vision,
                         "usd_per_m_in": round(pin, 4), "usd_per_m_out": round(pout, 4)})
         out.sort(key=lambda x: -x["created"])
         # "Featured": the newest three per well-known family.
@@ -288,6 +392,30 @@ class Models:
         if get_key("OPENROUTER_API_KEY"):
             return "openrouter:deepseek/deepseek-chat"
         raise ProviderError("No API key is set. Run scripts\\Set-AIKeys.ps1 on GEM12.")
+
+    def supports_images(self, model: str) -> bool:
+        provider = model.split(":", 1)[0]
+        if provider == "deepseek":
+            return False
+        if provider == "openrouter":
+            for m in self.openrouter_list():
+                if m["id"] == model:
+                    return bool(m.get("vision"))
+            return False
+        return False
+
+    def default_vision_model(self, cfg: dict) -> str | None:
+        v = str(cfg.get("vision_default_model") or "").strip()
+        if v and self.supports_images(v):
+            return v
+        entries = self.openrouter_list()
+        for m in entries:
+            if m.get("vision") and m.get("featured"):
+                return m["id"]
+        for m in entries:
+            if m.get("vision"):
+                return m["id"]
+        return None
 
     def chat(self, model: str, messages: list[dict], cfg: dict, store: Store,
              tools: list[dict] | None = None, projected_spend: float = 0.0) -> dict:
@@ -530,6 +658,36 @@ def make_server(store: Store | None = None, models: Models | None = None, host: 
                          "url": f"./?c={cid}&read={reply['id']}", "tag": cid,
                          "conversation": conv.get("title", "")[:80]}, important)
 
+    def build_model_messages(conv: dict, cfg: dict) -> list[dict]:
+        """Rebuild the model history from stored messages and attachments.
+
+        Only the last two image-bearing user turns carry image parts (read from
+        disk); older image turns get a ``[image: <n> attached earlier]`` suffix.
+        """
+        limit = int(cfg["history_messages"])
+        image_turn_ids = [m["id"] for m in conv["messages"]
+                          if m["role"] == "user" and m.get("attachments")]
+        keep = set(image_turn_ids[-2:])
+        out: list[dict] = []
+        for m in conv["messages"]:
+            if m["role"] not in ("user", "assistant") or m.get("error"):
+                continue
+            atts = m.get("attachments") or []
+            if m["id"] in image_turn_ids:
+                if m["id"] in keep:
+                    images: list[tuple[str, bytes]] = []
+                    for a in atts:
+                        got = store.attachment(a["id"])
+                        if got:
+                            images.append((got[0]["mime"], got[1]))
+                    out.append({"role": m["role"], "content": build_user_content(m["content"], images)})
+                else:
+                    out.append({"role": m["role"],
+                                "content": m["content"] + f" [image: {len(atts)} attached earlier]"})
+            else:
+                out.append({"role": m["role"], "content": m["content"]})
+        return out[-limit:]
+
     class Handler(BaseHTTPRequestHandler):
         server_version = "GEM12-AI2/0.2"
         sys_version = ""
@@ -537,12 +695,13 @@ def make_server(store: Store | None = None, models: Models | None = None, host: 
         def log_message(self, fmt: str, *args: Any) -> None:
             return  # never log URLs, prompts or identities
 
-        def _send(self, status: int, body: object, ctype: str = "application/json; charset=utf-8") -> None:
+        def _send(self, status: int, body: object, ctype: str = "application/json; charset=utf-8",
+                  cache: str | None = None) -> None:
             data = body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False).encode()
             self.send_response(status)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "no-store")
+            self.send_header("Cache-Control", cache if cache is not None else "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; "
                              "style-src 'self' 'unsafe-inline'; connect-src 'self'; object-src 'none'; "
@@ -574,9 +733,11 @@ def make_server(store: Store | None = None, models: Models | None = None, host: 
                 return False
             return True
 
-        def _body(self) -> dict:
+        def _body(self, limit: int = 256 * 1024) -> dict:
             n = int(self.headers.get("Content-Length") or 0)
-            if n > 256 * 1024:
+            if n < 0:
+                raise ValueError("invalid Content-Length")
+            if n > limit:
                 raise ValueError("request too large")
             j = json.loads(self.rfile.read(n) or b"{}") if n else {}
             if not isinstance(j, dict):
@@ -636,6 +797,13 @@ def make_server(store: Store | None = None, models: Models | None = None, host: 
             if m:
                 c = store.conversation(m.group(1))
                 return self._send(200 if c else 404, c or {"error": "not found"})
+            m = re.fullmatch(r"/api/attachments/([0-9a-f-]{36})", path)
+            if m:
+                got = store.attachment(m.group(1))
+                if not got:
+                    return self._send(404, {"error": "not found"})
+                meta, data = got
+                return self._send(200, data, meta["mime"], cache="private, max-age=86400")
             self._send(404, {"error": "not found"})
 
         def do_POST(self) -> None:
@@ -648,7 +816,8 @@ def make_server(store: Store | None = None, models: Models | None = None, host: 
             if path.startswith("/api/push/"):
                 return self._push_route(path, cfg)
             try:
-                body = self._body()
+                messages_route = bool(re.fullmatch(r"/api/conversations/[0-9a-f-]{36}/messages", path))
+                body = self._body(8 * 1024 * 1024 if messages_route else 256 * 1024)
                 if path == "/api/conversations":
                     model = str(body.get("model") or cfg["default_model"])[:200]
                     return self._send(201, store.create_conversation(str(body.get("title") or "New chat"), model))
@@ -669,17 +838,25 @@ def make_server(store: Store | None = None, models: Models | None = None, host: 
                     store.update_conversation(cid, orchestration_enabled=int(body.get("enabled") is True))
                     return self._send(200, store.conversation(cid))
                 content = str(body.get("content", "")).strip()
-                if not content or len(content) > 20000:
+                images = decode_images(body.get("images") or [])
+                if len(content) > 20000:
+                    return self._send(400, {"error": "message must be at most 20000 characters"})
+                if not content and not images:
                     return self._send(400, {"error": "message must be 1 to 20000 characters"})
                 if conv["pending"]:
                     return self._send(409, {"error": "still working on the last message"})
+                if images and not models.supports_images(conv["model"]):
+                    return self._send(400, {"error": "this model cannot see images",
+                                            "code": "model_cannot_see_images",
+                                            "suggested_model": models.default_vision_model(cfg)})
                 if not conv["messages"]:
-                    store.update_conversation(cid, title=content.splitlines()[0][:60])
-                store.add_message(cid, "user", content)
+                    store.update_conversation(cid, title=(content.splitlines()[0][:60] if content else "Image"))
+                message = store.add_message(cid, "user", content)
+                for mime, data in images:
+                    store.add_attachment(cid, message["id"], mime, data)
                 store.update_conversation(cid, pending=1)
-                history = [{"role": x["role"], "content": x["content"]} for x in conv["messages"]
-                           if x["role"] in ("user", "assistant") and not x["error"]][-int(cfg["history_messages"]):]
-                msgs = [{"role": "system", "content": SYSTEM_PROMPT}, *history, {"role": "user", "content": content}]
+                conv = store.conversation(cid)
+                msgs = [{"role": "system", "content": SYSTEM_PROMPT}, *build_model_messages(conv, cfg)]
                 # Work out the reply in the background so the phone can be locked meanwhile.
                 threading.Thread(target=answer, args=(cid, conv["model"], msgs, cfg,
                     bool(conv.get("orchestration_enabled"))), daemon=True).start()
