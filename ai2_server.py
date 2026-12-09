@@ -31,6 +31,7 @@ from contextlib import contextmanager
 from typing import Any, Iterator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import gwproxy  # noqa: E402
 import webpush  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent
@@ -582,11 +583,28 @@ def make_server(store: Store | None = None, models: Models | None = None, host: 
                 raise ValueError("expected a JSON object")
             return j
 
+        def _gw(self, cfg: dict, method: str, gw_path: str) -> None:
+            n = int(self.headers.get("Content-Length") or 0)
+            if n < 0 or n > 256 * 1024:
+                return self._send(400, {"error": "request too large"})
+            body = self.rfile.read(n) if n else b""
+            if not gwproxy.match(method, gw_path):
+                return self._send(404, {"error": "not found"})
+            try:
+                status, payload, ctype = gwproxy.forward(
+                    method, gw_path, self.headers, body,
+                    base=str(cfg.get("gateway_ui_url", "http://127.0.0.1:8766")))
+            except gwproxy.GatewayUnavailable:
+                return self._send(502, {"error": "Gateway unavailable"})
+            self._send(status, payload, ctype or "application/json; charset=utf-8")
+
         def do_GET(self) -> None:
             cfg = load_config()
             if not self._auth(cfg, False):
                 return
             path = self.path.split("?", 1)[0]
+            if path.startswith("/api/gw/"):
+                return self._gw(cfg, "GET", path[len("/api/gw/"):])
             if path in ("/", "/index.html"):
                 return self._send(200, (STATIC_DIR / "index.html").read_bytes(), "text/html; charset=utf-8")
             if path == "/manifest.webmanifest":
@@ -625,6 +643,8 @@ def make_server(store: Store | None = None, models: Models | None = None, host: 
             if not self._auth(cfg, True):
                 return
             path = self.path.split("?", 1)[0]
+            if path.startswith("/api/gw/"):
+                return self._gw(cfg, "POST", path[len("/api/gw/"):])
             if path.startswith("/api/push/"):
                 return self._push_route(path, cfg)
             try:
@@ -666,6 +686,15 @@ def make_server(store: Store | None = None, models: Models | None = None, host: 
                 return self._send(202, store.conversation(cid))
             except (ValueError, json.JSONDecodeError) as e:
                 return self._send(400, {"error": str(e)[:200]})
+
+        def do_PUT(self) -> None:
+            cfg = load_config()
+            if not self._auth(cfg, True):
+                return
+            path = self.path.split("?", 1)[0]
+            if path.startswith("/api/gw/"):
+                return self._gw(cfg, "PUT", path[len("/api/gw/"):])
+            self._send(404, {"error": "not found"})
 
         def _push_route(self, path: str, cfg: dict) -> None:
             try:
