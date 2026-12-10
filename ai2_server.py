@@ -32,6 +32,7 @@ from contextlib import contextmanager
 from typing import Any, Iterator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import claude_bridge  # noqa: E402
 import gwproxy  # noqa: E402
 import webpush  # noqa: E402
 
@@ -584,6 +585,15 @@ def make_server(store: Store | None = None, models: Models | None = None, host: 
                 else:
                     chat_messages[0] = {"role": "system", "content": SYSTEM_PROMPT +
                         "\\nGateway tools are disabled for this conversation; do not imply live status or task access."}
+                escalation = bool(claude_bridge.config(cfg)["claude_escalation_enabled"])
+                if escalation:
+                    tool_defs = list(tool_defs) + [claude_bridge.TOOL]
+                    chat_messages[0] = {"role": "system", "content": chat_messages[0]["content"] + claude_bridge.ROUTER_PROMPT}
+                last_user = next((m.get("content") for m in reversed(msgs) if m.get("role") == "user"), "")
+                if isinstance(last_user, list):
+                    last_user = " ".join(str(p.get("text", "")) for p in last_user if p.get("type") == "text")
+                claude_answer: dict | None = None
+                claude_calls = 0
 
                 r = None
                 tool_calls_used = 0
@@ -621,18 +631,34 @@ def make_server(store: Store | None = None, models: Models | None = None, host: 
                             args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
                             if not isinstance(args, dict) or len(json.dumps(args)) > 8000:
                                 raise ValueError("invalid tool arguments")
-                            if name == "submit_task":
-                                task_submissions += 1
-                                if task_submissions > 1:
-                                    raise ValueError("only one pending task can be requested per AI2 message")
-                            result_text = mcp_call(name, args)
+                            if name == "ask_claude" and escalation:
+                                claude_calls += 1
+                                if claude_calls > 1:
+                                    raise ValueError("only one Claude hand-off per AI2 message")
+                                res = claude_bridge.ask_claude(str(args.get("brief") or ""), str(last_user or ""), cfg,
+                                                               effort=str(args.get("effort") or "normal"))
+                                if res["ok"]:
+                                    claude_answer = res
+                                    break
+                                result_text = json.dumps({"error": res["text"]})
+                            else:
+                                if name == "submit_task":
+                                    task_submissions += 1
+                                    if task_submissions > 1:
+                                        raise ValueError("only one pending task can be requested per AI2 message")
+                                result_text = mcp_call(name, args)
                         except Exception as exc:
                             result_text = json.dumps({"error": f"Tool call was not completed ({type(exc).__name__})."})
                         if not call_id:
                             call_id = f"ai2-call-{tool_calls_used + 1}"
                         chat_messages.append({"role": "tool", "tool_call_id": call_id, "content": result_text})
                         tool_calls_used += 1
+                    if claude_answer:
+                        break
 
+                if claude_answer:
+                    r = {"text": claude_answer["text"]}
+                    model = f"claude:{claude_answer['model']} (via {model.split(':', 1)[-1]})"
                 if r is None:
                     raise ProviderError("the model returned no response")
                 text, speak = split_speak(str(r.get("text") or ""))
