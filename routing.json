@@ -1,0 +1,16 @@
+{
+  "_comment": "Shared role-to-model routing table for AI2, delegate.py, and claude_bridge.py (flat key->target strings for routing.py).",
+  "front_desk": "deepseek:deepseek-flash",
+  "quick": "deepseek-flash",
+  "research": "agy",
+  "synthesis": "agy",
+  "planning": "agy",
+  "agy_model": "gemini-4-hydrogen-high",
+  "code": "codex",
+  "shell": "opencode:deepseek/deepseek-flash",
+  "bulk": "openrouter:~deepseek/deepseek-flash-latest",
+  "second_opinion": "deepseek-v4-pro",
+  "review": "sonnet",
+  "escalation": "sonnet",
+  "escalation_deep": "opus"
+}

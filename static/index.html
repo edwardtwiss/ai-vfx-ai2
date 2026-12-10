@@ -81,6 +81,7 @@ dialog select{padding:6px;border-radius:8px;border:1px solid var(--edge);backgro
 <header>
   <h1 id="title" title="Conversations">AI2<small id="sub">Connecting…</small></h1>
   <button id="bell" aria-label="Approvals and progress">🔔<b id="bellCount"></b></button>
+  <button id="reportsBtn" aria-label="Reports">📄<b id="reportsCount"></b></button>
   <button id="settingsBtn" aria-label="Settings">⚙</button>
   <button id="list" aria-label="Conversations">Chats</button>
   <button id="new" class="primary">New</button>
@@ -125,6 +126,7 @@ dialog select{padding:6px;border-radius:8px;border:1px solid var(--edge);backgro
 </dialog>
 <dialog id="approvals"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><strong>Approvals</strong><span style="display:flex;gap:8px"><button id="speakProgress" type="button">🔊 Speak progress</button><button id="closeApprovals">Close</button></span></div>
   <div id="gwWarn" class="warnbar"></div><div id="apList"></div></dialog>
+<dialog id="reports"><div style="display:flex;justify-content:space-between;align-items:center"><strong>Reports</strong><button id="closeReports">Close</button></div><div id="reportList"></div></dialog>
 <dialog id="convs"><div style="display:flex;justify-content:space-between;align-items:center"><strong>Conversations</strong><button id="closeConvs">Close</button></div><div id="convList"></div></dialog>
 <script>
 const $=s=>document.querySelector(s);
@@ -191,6 +193,16 @@ async function showList(){const {conversations}=await api('conversations');const
   $('#convs').showModal()}
 $('#list').onclick=$('#title').onclick=()=>showList().catch(e=>status(e.message));
 $('#closeConvs').onclick=()=>$('#convs').close();
+// Reports: static pages published into data/reports (scripts/publish_report.py). The count shows unseen ones.
+async function loadReports(){try{S.reports=(await api('reports')).reports||[]}catch(e){S.reports=[]}
+  const seen=pref.get('reportsSeen','');$('#reportsCount').textContent=S.reports.filter(r=>r.created>seen).length||'';return S.reports}
+async function openReports(){const list=await loadReports(),box=$('#reportList');box.replaceChildren();
+  if(!list.length)box.append(el('p','No reports yet.'));
+  for(const r of list){const a=el('a',null,'report');a.href='reports/'+r.id+'/';a.target='_blank';a.rel='noopener';a.style.cssText='display:block;padding:10px 0;border-bottom:1px solid #333;color:inherit;text-decoration:none';
+    a.append(el('strong',r.title),el('div',(r.created||'').slice(0,16).replace('T',' ')+(r.author?' · '+r.author:''),'meta'),el('div',r.summary));box.append(a)}
+  if(list.length)pref.set('reportsSeen',list[0].created);$('#reportsCount').textContent='';$('#reports').showModal()}
+$('#reportsBtn').onclick=openReports;$('#closeReports').onclick=()=>$('#reports').close();
+loadReports();setInterval(()=>{if(!document.hidden)loadReports()},60000);
 $('#orchestration').onchange=async e=>{const enabled=e.target.checked;try{if(!S.conv)await newConv();S.conv=await api(`conversations/${S.conv.id}/orchestration`,'POST',{enabled});$('#orchestration').checked=!!S.conv.orchestration_enabled}
   catch(err){e.target.checked=!enabled;status('Could not update gateway tools: '+err.message)}};
 

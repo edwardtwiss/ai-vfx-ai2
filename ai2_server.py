@@ -33,25 +33,35 @@ from typing import Any, Iterator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import claude_bridge  # noqa: E402
+import farm_tools  # noqa: E402
 import gwproxy  # noqa: E402
+import routing  # noqa: E402
 import webpush  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent
 DATA_DIR = ROOT / "data"
 DB_PATH = DATA_DIR / "ai2.sqlite3"
 STATIC_DIR = ROOT / "static"
+# Reports live in DATA_DIR / "reports": one folder per report: index.html (+ images), meta.json; see scripts/publish_report.py
+REPORT_TYPES = {".html": "text/html; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png",
+                ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".css": "text/css; charset=utf-8",
+                ".md": "text/plain; charset=utf-8", ".json": "application/json; charset=utf-8"}
+# Reports are static documents: no scripts, no external loads, no forms.
+REPORT_CSP = ("default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; "
+              "form-action 'none'; frame-ancestors 'none'")
 CONFIG_PATH = ROOT / "config.json"
 HOST, PORT = "127.0.0.1", 8767
 
 DEFAULTS: dict[str, Any] = {
-    "default_model": "deepseek:deepseek-chat",
+    "default_model": "deepseek:deepseek-flash",
     "allowed_tailscale_login": "",          # empty = any tailnet identity the dashboard accepts
     "dashboard_session_key": r"C:\Farm\control\data\session.key",
-    "max_tokens": 2000,
+    "max_tokens": 8000,
     "history_messages": 30,
     "vision_default_model": "",
     "openrouter_daily_usd_limit": 2.0,
     "request_timeout_s": 180,
+    "farm_status_enabled": True,
     # VAPID contact sent to the push service (Apple/Google). Generic on purpose.
     "push_subject": "mailto:ai2-push@example.com",
 }
@@ -69,8 +79,8 @@ SPEAK: <one short sentence to read aloud>
 Otherwise do not add that line."""
 
 DEEPSEEK_MODELS = [
-    {"id": "deepseek:deepseek-chat", "name": "DeepSeek Chat (direct)", "provider": "deepseek", "group": "DeepSeek direct"},
-    {"id": "deepseek:deepseek-reasoner", "name": "DeepSeek Reasoner (direct)", "provider": "deepseek", "group": "DeepSeek direct"},
+    {"id": "deepseek:deepseek-flash", "name": "DeepSeek V4.1 Flash (direct)", "provider": "deepseek", "group": "DeepSeek direct"},
+    {"id": "deepseek:deepseek-v4-pro", "name": "DeepSeek V4 Pro (direct)", "provider": "deepseek", "group": "DeepSeek direct"},
 ]
 FAMILIES = [("anthropic/claude", "Claude"), ("openai/gpt", "OpenAI GPT"), ("openai/o", "OpenAI reasoning"),
             ("google/gemini", "Gemini"), ("deepseek/", "DeepSeek"), ("qwen/", "Qwen"),
@@ -147,17 +157,38 @@ def build_user_content(text: str, images: list[tuple[str, bytes]]) -> str | list
     return parts
 
 
+def list_reports() -> list[dict]:
+    """Published reports, newest first. Each folder in data/reports holds index.html and meta.json
+    ({"title", "summary", "created", "author"}); folders without meta.json are listed by name."""
+    out = []
+    if not (Path(DATA_DIR) / "reports").is_dir():
+        return out
+    for d in (Path(DATA_DIR) / "reports").iterdir():
+        if not (d.is_dir() and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,79}", d.name) and (d / "index.html").is_file()):
+            continue
+        try:
+            meta = json.loads((d / "meta.json").read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            meta = {}
+        out.append({"id": d.name, "title": str(meta.get("title") or d.name)[:200],
+                    "summary": str(meta.get("summary") or "")[:500], "author": str(meta.get("author") or "")[:80],
+                    "created": str(meta.get("created") or "")[:40]})
+    return sorted(out, key=lambda r: r["created"], reverse=True)
+
+
 def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
 def load_config() -> dict[str, Any]:
     cfg = dict(DEFAULTS)
+    loaded: dict[str, Any] = {}
     if CONFIG_PATH.exists():
-        loaded = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))
-        if isinstance(loaded, dict):
-            cfg.update(loaded)
-    return cfg
+        raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))
+        if isinstance(raw, dict):
+            loaded = raw
+            cfg.update(raw)
+    return routing.apply_routing(cfg, loaded)
 
 
 def get_key(name: str) -> str | None:
@@ -390,9 +421,9 @@ class Models:
         if provider == "openrouter" and get_key("OPENROUTER_API_KEY"):
             return model
         if get_key("DEEPSEEK_API_KEY"):
-            return "deepseek:deepseek-chat"
+            return "deepseek:deepseek-flash"
         if get_key("OPENROUTER_API_KEY"):
-            return "openrouter:deepseek/deepseek-chat"
+            return "openrouter:~deepseek/deepseek-flash-latest"
         raise ProviderError("No API key is set. Run scripts\\Set-AIKeys.ps1 on GEM12.")
 
     def supports_images(self, model: str) -> bool:
@@ -422,7 +453,13 @@ class Models:
     def chat(self, model: str, messages: list[dict], cfg: dict, store: Store,
              tools: list[dict] | None = None, projected_spend: float = 0.0) -> dict:
         provider, name = model.split(":", 1)
-        body = {"model": name, "messages": messages, "max_tokens": int(cfg["max_tokens"])}
+        if provider == "deepseek":
+            name = {"deepseek-chat": "deepseek-flash", "deepseek-reasoner": "deepseek-v4-pro"}.get(name, name)
+        max_tokens = int(cfg["max_tokens"])
+        if provider == "deepseek":
+            # DeepSeek V4 defaults to high reasoning effort and counts reasoning inside max_tokens.
+            max_tokens = max(max_tokens, 8000)
+        body = {"model": name, "messages": messages, "max_tokens": max_tokens}
         if tools:
             body["tools"] = tools
             body["tool_choice"] = "auto"
@@ -569,31 +606,40 @@ def make_server(store: Store | None = None, models: Models | None = None, host: 
                 model = models.resolve(conv_model, cfg)
                 chat_messages = list(msgs)
                 tool_defs: list[dict] = []
+                farm_defs = list(farm_tools.TOOLS) if cfg.get("farm_status_enabled", True) else []
                 if orchestration_enabled:
                     try:
                         tool_defs = mcp_list_tools()
                     except Exception:
                         chat_messages[0] = {"role": "system", "content": SYSTEM_PROMPT +
-                            "\\nThe local orchestration gateway is currently unreachable. Do not claim live status or task access."}
+                            "\nThe local orchestration gateway is currently unreachable. Do not claim gateway task access."}
                     else:
                         if not tool_defs:
                             chat_messages[0] = {"role": "system", "content": SYSTEM_PROMPT +
-                                "\\nNo approved gateway tools are currently available. Do not claim live status or task access."}
+                                "\nNo approved gateway tools are currently available. Do not claim gateway task access."}
                         else:
-                            chat_messages[0] = {"role": "system", "content": SYSTEM_PROMPT + "\\nUse gateway tools when they are needed to answer the user. "
+                            chat_messages[0] = {"role": "system", "content": SYSTEM_PROMPT + "\nUse gateway tools when they are needed to answer the user. "
                                 "Only submit a development task when the user clearly asks you to create one; it will still require separate user approval."}
                 else:
-                    chat_messages[0] = {"role": "system", "content": SYSTEM_PROMPT +
-                        "\\nGateway tools are disabled for this conversation; do not imply live status or task access."}
-                escalation = bool(claude_bridge.config(cfg)["claude_escalation_enabled"])
-                if escalation:
-                    tool_defs = list(tool_defs) + [claude_bridge.TOOL]
+                    note = ("\nGateway task tools are disabled for this conversation; read-only farm status tools are available for live node/Deadline checks."
+                            if farm_defs else
+                            "\nGateway tools are disabled for this conversation; do not imply live status or task access.")
+                    chat_messages[0] = {"role": "system", "content": SYSTEM_PROMPT + note}
+                if farm_defs:
+                    tool_defs = list(tool_defs) + farm_defs
+                bridge_cfg = claude_bridge.config(cfg)
+                claude_esc = bool(bridge_cfg["claude_escalation_enabled"])
+                agy_esc = bool(bridge_cfg["agy_escalation_enabled"])
+                if agy_esc or claude_esc:
+                    extra_tools = ([claude_bridge.AGY_TOOL] if agy_esc else []) + ([claude_bridge.TOOL] if claude_esc else [])
+                    tool_defs = list(tool_defs) + extra_tools
                     chat_messages[0] = {"role": "system", "content": chat_messages[0]["content"] + claude_bridge.ROUTER_PROMPT}
                 last_user = next((m.get("content") for m in reversed(msgs) if m.get("role") == "user"), "")
                 if isinstance(last_user, list):
                     last_user = " ".join(str(p.get("text", "")) for p in last_user if p.get("type") == "text")
-                claude_answer: dict | None = None
-                claude_calls = 0
+                escalated_answer: dict | None = None
+                escalation_calls = 0
+                saw_farm_data = False
 
                 r = None
                 tool_calls_used = 0
@@ -631,14 +677,29 @@ def make_server(store: Store | None = None, models: Models | None = None, host: 
                             args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
                             if not isinstance(args, dict) or len(json.dumps(args)) > 8000:
                                 raise ValueError("invalid tool arguments")
-                            if name == "ask_claude" and escalation:
-                                claude_calls += 1
-                                if claude_calls > 1:
-                                    raise ValueError("only one Claude hand-off per AI2 message")
+                            if saw_farm_data and name in ("ask_agy", "ask_claude", "submit_task"):
+                                result_text = json.dumps({"error": "For safety, ask_agy, ask_claude, and submit_task cannot run after reading farm status in the same turn."})
+                            elif name in farm_tools.TOOL_NAMES and farm_defs:
+                                saw_farm_data = True
+                                result_text = farm_tools.call_tool(name)
+                            elif name == "ask_agy" and agy_esc:
+                                escalation_calls += 1
+                                if escalation_calls > 1:
+                                    raise ValueError("only one escalation hand-off per AI2 message")
+                                res = claude_bridge.ask_agy(str(args.get("brief") or ""), str(last_user or ""), cfg,
+                                                            mode=str(args.get("mode") or "plan"))
+                                if res["ok"]:
+                                    escalated_answer = {"agent": "agy", **res}
+                                    break
+                                result_text = json.dumps({"error": res["text"]})
+                            elif name == "ask_claude" and claude_esc:
+                                escalation_calls += 1
+                                if escalation_calls > 1:
+                                    raise ValueError("only one escalation hand-off per AI2 message")
                                 res = claude_bridge.ask_claude(str(args.get("brief") or ""), str(last_user or ""), cfg,
                                                                effort=str(args.get("effort") or "normal"))
                                 if res["ok"]:
-                                    claude_answer = res
+                                    escalated_answer = {"agent": "claude", **res}
                                     break
                                 result_text = json.dumps({"error": res["text"]})
                             else:
@@ -653,12 +714,12 @@ def make_server(store: Store | None = None, models: Models | None = None, host: 
                             call_id = f"ai2-call-{tool_calls_used + 1}"
                         chat_messages.append({"role": "tool", "tool_call_id": call_id, "content": result_text})
                         tool_calls_used += 1
-                    if claude_answer:
+                    if escalated_answer:
                         break
 
-                if claude_answer:
-                    r = {"text": claude_answer["text"]}
-                    model = f"claude:{claude_answer['model']} (via {model.split(':', 1)[-1]})"
+                if escalated_answer:
+                    r = {"text": escalated_answer["text"]}
+                    model = f"{escalated_answer['agent']}:{escalated_answer['model']} (via {model.split(':', 1)[-1]})"
                 if r is None:
                     raise ProviderError("the model returned no response")
                 text, speak = split_speak(str(r.get("text") or ""))
@@ -723,16 +784,16 @@ def make_server(store: Store | None = None, models: Models | None = None, host: 
             return  # never log URLs, prompts or identities
 
         def _send(self, status: int, body: object, ctype: str = "application/json; charset=utf-8",
-                  cache: str | None = None) -> None:
+                  cache: str | None = None, csp: str | None = None) -> None:
             data = body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False).encode()
             self.send_response(status)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", cache if cache is not None else "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+            self.send_header("Content-Security-Policy", csp or ("default-src 'self'; script-src 'self' 'unsafe-inline'; "
                              "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; "
-                             "base-uri 'self'; frame-ancestors 'none'")
+                             "base-uri 'self'; frame-ancestors 'none'"))
             self.end_headers()
             self.wfile.write(data)
 
@@ -824,6 +885,22 @@ def make_server(store: Store | None = None, models: Models | None = None, host: 
             if m:
                 c = store.conversation(m.group(1))
                 return self._send(200 if c else 404, c or {"error": "not found"})
+            if path == "/api/reports":
+                return self._send(200, {"reports": list_reports()})
+            m = re.fullmatch(r"/reports/([a-z0-9][a-z0-9-]{0,79})(?:/([A-Za-z0-9][A-Za-z0-9._-]{0,99})?)?", path)
+            if m:
+                slug, name = m.group(1), m.group(2) or "index.html"
+                if m.group(2) is None and not path.endswith("/"):
+                    self.send_response(302)  # relative links inside the report need the trailing slash
+                    self.send_header("Location", "/ai2" + path + "/")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                ctype = REPORT_TYPES.get(Path(name).suffix.lower())
+                fpath = (Path(DATA_DIR) / "reports") / slug / name
+                if not ctype or ".." in name or not fpath.is_file():
+                    return self._send(404, {"error": "not found"})
+                return self._send(200, fpath.read_bytes(), ctype, cache="private, max-age=300", csp=REPORT_CSP)
             m = re.fullmatch(r"/api/attachments/([0-9a-f-]{36})", path)
             if m:
                 got = store.attachment(m.group(1))

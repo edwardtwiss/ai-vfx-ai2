@@ -19,11 +19,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 RUN_LOG = ROOT / "data" / "claude_runs.jsonl"
+AGY_RUN_LOG = ROOT / "data" / "agy_runs.jsonl"
 WORK_ROOT = Path(r"C:\AI-VFX\work")
 CLAUDE_DIR = WORK_ROOT / "claude"
+AGY_DIR = WORK_ROOT / "agy"
 PYTHON = r"C:/AI-VFX/gateway/.venv/Scripts/python.exe"
 DELEGATE = "C:/AI-VFX/ai2/delegate.py"
 _lock = threading.Lock()
+_agy_lock = threading.Lock()
 
 DEFAULTS = {
     "claude_escalation_enabled": True,
@@ -32,6 +35,33 @@ DEFAULTS = {
     "claude_daily_runs_limit": 10,
     "claude_timeout_s": 1800,
     "claude_max_turns": 40,
+    "agy_escalation_enabled": True,
+    "agy_model": "gemini-4-hydrogen-high",
+    "agy_timeout_s": 900,
+}
+
+AGY_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "ask_agy",
+        "description": (
+            "Hand the request to Antigravity (Gemini 4 Hydrogen High on the user's Google account, zero extra Claude "
+            "cost), which can read local and NAS (\\\\192.168.0.106\\Claude) files, inspect logs/manuals, search the "
+            "web, run read-only farm checks, draft plans/scripts, and delegate coding to Codex or OpenCode. "
+            "Prefer ask_agy BEFORE ask_claude for research, log/doc synthesis, farm/inventory checks, planning, "
+            "and ordinary scripting."),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "brief": {"type": "string", "description": "A self-contained brief: what the user wants, why, "
+                          "relevant details from the conversation, and what a good result looks like."},
+                "mode": {"type": "string", "enum": ["plan", "accept-edits", "usage"],
+                         "description": "plan (read-only analysis/research, default), accept-edits (only for writing under C:\\AI-VFX\\work\\agy), "
+                                        "or usage (just report the Antigravity account's quota usage; use this for any quota/allowance question)"},
+            },
+            "required": ["brief"],
+        },
+    },
 }
 
 TOOL = {
@@ -39,11 +69,9 @@ TOOL = {
     "function": {
         "name": "ask_claude",
         "description": (
-            "Hand the request to Claude, the lead engineer, who can read files, search the web, and delegate "
-            "coding or bulk work to Codex, OpenCode and DeepSeek. Use it for: changes to code, scripts or "
-            "files; multi-step engineering; homelab or render-farm decisions; debugging; anything you would "
-            "have to guess at. Do NOT use it for chit-chat, quick facts, explanations, rewording or anything "
-            "you can answer well yourself: Claude has a limited weekly allowance."),
+            "Hand the request to Claude, the lead architect, ONLY for high-stakes architecture decisions, "
+            "security-sensitive Gateway/router/MongoDB/service-account changes, final review of risky diffs, or "
+            "hard debugging that ask_agy could not solve. Claude has a strict weekly allowance — prefer ask_agy first."),
         "parameters": {
             "type": "object",
             "properties": {
@@ -58,19 +86,21 @@ TOOL = {
 }
 
 ROUTER_PROMPT = (
-    "\nYou are the front desk. Answer simple things yourself. When a request needs real engineering, file or "
-    "code changes, farm decisions, or careful judgment, call ask_claude once with a complete brief, and do "
-    "not try to do that work yourself. Claude's reply is shown to the user directly.")
+    "\nYou are the front desk. Answer simple things yourself. For reading large logs/docs/manuals, web/driver "
+    "research, farm/inventory reconciliation, planning, or ordinary PowerShell/Python work, call ask_agy first "
+    "(included on the user's Google account). Call ask_claude ONLY for architecture decisions, security-sensitive "
+    "Gateway/router/MongoDB changes, or final review of risky diffs. The escalated reply is shown to the user directly.")
 
 ORCHESTRATOR_PROMPT = f"""You were called from AI2, the user's phone hub, by the DeepSeek front-desk model.
 You are the lead engineer and router. Conserve your own usage: the user's weekly Claude allowance is limited.
-Plan, decide, review, and delegate the bulk of the work:
-- Drafting, summarising, bulk text, second opinions, simple code: DeepSeek (cheap):
+Check routing policy with `{PYTHON} {DELEGATE} route`, then delegate the bulk of the work:
+- Log/dump reading, summaries, drafts: DeepSeek (`deepseek-flash` default, `--reasoner` for `deepseek-v4-pro`):
   {PYTHON} {DELEGATE} deepseek [--reasoner] <<'EOF'
   ...prompt...
   EOF
-- Long context or a different model family: {PYTHON} {DELEGATE} openrouter --model <id> <<'EOF' ... EOF
-  (daily cap applies; for example google/gemini-2.5-pro or qwen/qwen3-coder)
+- Doc/manual/NAS synthesis, web research, planning/splitting (free Google-account quota): Antigravity (`agy`):
+  {PYTHON} {DELEGATE} agy [--mode plan|accept-edits] <<'EOF' ... EOF
+- Long context or a different model family via OpenRouter: {PYTHON} {DELEGATE} openrouter --model <id> <<'EOF' ... EOF
 - Code that must be written and run: Codex or OpenCode in a folder under C:/AI-VFX/work/<short-task-name>:
   {PYTHON} {DELEGATE} codex --dir C:/AI-VFX/work/<task> <<'EOF' ... EOF
   {PYTHON} {DELEGATE} opencode --dir C:/AI-VFX/work/<task> <<'EOF' ... EOF
@@ -153,3 +183,79 @@ def ask_claude(brief: str, user_text: str, cfg: dict, effort: str = "normal", ru
         return {"ok": True, "model": model, "text": text}
     finally:
         _lock.release()
+
+
+def _log_agy(record: dict) -> None:
+    AGY_RUN_LOG.parent.mkdir(parents=True, exist_ok=True)
+    with AGY_RUN_LOG.open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), **record}) + "\n")
+
+
+def build_agy_command(exe: str, model: str, mode: str, prompt: str) -> list[str]:
+    safe_mode = mode if mode in ("plan", "accept-edits") else "plan"
+    return [exe, "--sandbox", "--mode", safe_mode, "--disable-slash-commands", "--output-format", "text",
+            "--model", model, "-p", prompt]
+
+
+def _agy_usage(exe: str, runner) -> dict:
+    """Quota questions: run `agy usage` (read-only, no model call) instead of asking the agent to find it."""
+    AGY_DIR.mkdir(parents=True, exist_ok=True)
+    t0 = time.time()
+    try:
+        p = runner([exe, "usage"], cwd=str(AGY_DIR), input="", capture_output=True, text=True, encoding="utf-8",
+                   errors="replace", timeout=60, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except subprocess.TimeoutExpired:
+        _log_agy({"mode": "usage", "ok": False, "error": "timeout", "secs": round(time.time() - t0)})
+        return {"ok": False, "model": "", "text": "Antigravity's usage check timed out."}
+    text = (p.stdout or "").strip()
+    ok = p.returncode == 0 and bool(text)
+    _log_agy({"mode": "usage", "ok": ok, "rc": p.returncode, "out_chars": len(text), "secs": round(time.time() - t0)})
+    if not ok:
+        err = (p.stderr or text or "no output").strip()[-600:]
+        return {"ok": False, "model": "", "text": f"Antigravity's usage check failed: {err}"}
+    return {"ok": True, "model": "agy usage", "text": "Antigravity account usage (from `agy usage`):\n" + text}
+
+
+def ask_agy(brief: str, user_text: str, cfg: dict, mode: str = "plan", runner=subprocess.run) -> dict:
+    """Run Antigravity (agy) headless for phone escalations. Returns {"ok": bool, "text": str, "model": str}."""
+    c = config(cfg)
+    if not c["agy_escalation_enabled"]:
+        return {"ok": False, "text": "Antigravity escalation is turned off in AI2's config.", "model": ""}
+    exe = shutil.which("agy")
+    if not exe:
+        return {"ok": False, "text": "Antigravity CLI (agy) is not installed on PATH.", "model": ""}
+    model = str(c["agy_model"])
+    if mode == "usage":
+        return _agy_usage(exe, runner)
+    safe_mode = mode if mode in ("plan", "accept-edits") else "plan"
+    prompt = (
+        "You were called from AI2, the user's phone hub, by the DeepSeek front-desk model.\n"
+        "Follow GEMINI.md and farm rules: no local renders, no farm shutdowns without approval, no secrets, "
+        "do not modify files outside C:\\AI-VFX\\work\\agy without explicit approval.\n"
+        "Reply for a phone: at most about 150 words, plain sentences, what was checked/done and any next step. "
+        "If the user must hear something right away, end with one line: SPEAK: <one short sentence>\n\n"
+        f"Brief from the front-desk model:\n{brief.strip()}\n\n"
+        f"The user's latest message, verbatim:\n{user_text.strip()}"
+    )
+    AGY_DIR.mkdir(parents=True, exist_ok=True)
+    if not _agy_lock.acquire(timeout=5):
+        return {"ok": False, "model": "", "text": "Antigravity is busy with another AI2 request. Ask again shortly."}
+    t0 = time.time()
+    try:
+        try:
+            p = runner(build_agy_command(exe, model, safe_mode, prompt), cwd=str(AGY_DIR), input="",
+                       capture_output=True, text=True, encoding="utf-8", errors="replace",
+                       timeout=int(c["agy_timeout_s"]), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except subprocess.TimeoutExpired:
+            _log_agy({"model": model, "mode": safe_mode, "ok": False, "error": "timeout", "secs": round(time.time() - t0)})
+            return {"ok": False, "model": model, "text": "Antigravity ran out of time on this request."}
+        text = (p.stdout or "").strip()
+        ok = p.returncode == 0 and bool(text)
+        _log_agy({"model": model, "mode": safe_mode, "ok": ok, "rc": p.returncode,
+                  "out_chars": len(text), "secs": round(time.time() - t0)})
+        if not ok:
+            err = (p.stderr or text or "no output").strip()[-600:]
+            return {"ok": False, "model": model, "text": f"Antigravity could not finish: {err}"}
+        return {"ok": True, "model": model, "text": text}
+    finally:
+        _agy_lock.release()

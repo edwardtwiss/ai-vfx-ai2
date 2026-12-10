@@ -2,3 +2,5 @@ data/
 __pycache__/
 *.pyc
 config.json
+SMCIPMITool.properties
+smcrakp.properties

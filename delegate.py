@@ -6,9 +6,10 @@ Claude calls this through its Bash tool to hand work to cheaper agents:
     $PY C:/AI-VFX/ai2/delegate.py deepseek [--reasoner] <<'EOF'
     prompt...
     EOF
-    $PY C:/AI-VFX/ai2/delegate.py openrouter --model google/gemini-2.5-pro <<'EOF' ... EOF
+    $PY C:/AI-VFX/ai2/delegate.py openrouter [--model google/gemini-2.5-pro] <<'EOF' ... EOF
     $PY C:/AI-VFX/ai2/delegate.py codex --dir C:/AI-VFX/work/<task> <<'EOF' ... EOF
     $PY C:/AI-VFX/ai2/delegate.py opencode --dir C:/AI-VFX/work/<task> <<'EOF' ... EOF
+    $PY C:/AI-VFX/ai2/delegate.py agy --dir C:/AI-VFX/work/<task> <<'EOF' ... EOF
     $PY C:/AI-VFX/ai2/delegate.py usage            # today's delegations and spend
 
 The prompt is read from stdin. Code agents (codex, opencode) may only work in a folder under
@@ -30,20 +31,73 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+import routing  # noqa: E402
+
 LOG = ROOT / "data" / "delegations.jsonl"
 CONFIG = ROOT / "config.json"
 WORK_ROOT = Path(r"C:\AI-VFX\work")
 MAX_OUT = 12000
 DEFAULTS = {"delegate_openrouter_daily_usd_limit": 3.0, "delegate_code_timeout_s": 1800}
+DEEPSEEK_PRICING = {
+    # Off-peak USD per 1M tokens (Peak M-F 01:00-04:00 & 06:00-10:00 UTC is 2x).
+    "deepseek-flash": (0.003, 0.15, 0.60),
+    "deepseek-chat": (0.003, 0.15, 0.60),
+    "deepseek-v4-pro": (0.022, 0.66, 1.98),
+    "deepseek-reasoner": (0.022, 0.66, 1.98),
+}
+
+
+def _deepseek_cost(model: str, usage: dict, now_utc: datetime | None = None) -> float | None:
+    rates = DEEPSEEK_PRICING.get(model)
+    if not rates:
+        return None
+    dt = now_utc or datetime.now(timezone.utc)
+    peak = dt.weekday() < 5 and (1 <= dt.hour < 4 or 6 <= dt.hour < 10)
+    mult = 2.0 if peak else 1.0
+    in_tok = int(usage.get("prompt_tokens") or 0)
+    hit = min(in_tok, int(usage.get("prompt_cache_hit_tokens") or 0))
+    miss = max(0, in_tok - hit)
+    out_tok = int(usage.get("completion_tokens") or 0)
+    hit_r, miss_r, out_r = rates
+    return round(((hit * hit_r + miss * miss_r + out_tok * out_r) * mult) / 1_000_000, 6)
+
+
+def _find_opencode() -> str | None:
+    appdata = os.environ.get("APPDATA", "")
+    if appdata:
+        cli_root = Path(appdata) / "ai.opencode.desktop" / "cli"
+        if cli_root.is_dir():
+            candidates = sorted(cli_root.glob("*-x64/opencode-cli.exe"), reverse=True)
+            if candidates:
+                return str(candidates[0])
+    return shutil.which("opencode")
+
+
+def _find_agy() -> str | None:
+    found = shutil.which("agy")
+    if found:
+        return found
+    local = os.environ.get("LOCALAPPDATA", "")
+    if local:
+        cand = Path(local) / "agy" / "bin" / "agy.exe"
+        if cand.is_file():
+            return str(cand)
+    return None
 
 
 def cfg() -> dict:
     out = dict(DEFAULTS)
+    raw: dict = {}
     try:
-        out.update(json.loads(CONFIG.read_text(encoding="utf-8")))
+        loaded = json.loads(CONFIG.read_text(encoding="utf-8-sig"))
+        if isinstance(loaded, dict):
+            raw = loaded
+            out.update(loaded)
     except (OSError, ValueError):
         pass
-    return out
+    return routing.apply_routing(out, raw)
 
 
 def get_key(name: str) -> str:
@@ -108,13 +162,17 @@ def chat(url: str, key: str, body: dict, timeout: int = 300) -> dict:
 
 def run_deepseek(args) -> None:
     prompt, t0 = read_prompt(), time.time()
-    model = "deepseek-reasoner" if args.reasoner else "deepseek-chat"
+    default_ds = routing.role_target("quick").removeprefix("deepseek:") or "deepseek-flash"
+    model = "deepseek-v4-pro" if args.reasoner else default_ds
+    model = {"deepseek-chat": "deepseek-flash", "deepseek-reasoner": "deepseek-v4-pro"}.get(model, model)
     msgs = ([{"role": "system", "content": args.system}] if args.system else []) + [{"role": "user", "content": prompt}]
     r = chat("https://api.deepseek.com/chat/completions", get_key("DEEPSEEK_API_KEY"),
-             {"model": model, "messages": msgs, "max_tokens": args.max_tokens, "stream": False})
+             {"model": model, "messages": msgs, "max_tokens": max(int(args.max_tokens), 8000), "stream": False})
     u = r.get("usage") or {}
+    cost = _deepseek_cost(model, u)
     log({"agent": "deepseek", "model": model, "prompt_chars": len(prompt), "in_tokens": u.get("prompt_tokens"),
-         "cached_tokens": u.get("prompt_cache_hit_tokens"), "out_tokens": u.get("completion_tokens"), "secs": round(time.time() - t0, 1)})
+         "cached_tokens": u.get("prompt_cache_hit_tokens"), "out_tokens": u.get("completion_tokens"),
+         "cost_usd": cost, "secs": round(time.time() - t0, 1)})
     print(clip(r["choices"][0]["message"]["content"] or ""))
 
 
@@ -124,11 +182,12 @@ def run_openrouter(args) -> None:
     if spent >= limit:
         sys.exit(f"OpenRouter delegation cap reached today (${spent:.2f} of ${limit:.2f}); use deepseek instead")
     prompt, t0 = read_prompt(), time.time()
+    model = args.model or routing.role_target("bulk").removeprefix("openrouter:") or "~deepseek/deepseek-flash-latest"
     msgs = ([{"role": "system", "content": args.system}] if args.system else []) + [{"role": "user", "content": prompt}]
     r = chat("https://openrouter.ai/api/v1/chat/completions", get_key("OPENROUTER_API_KEY"),
-             {"model": args.model, "messages": msgs, "max_tokens": args.max_tokens, "usage": {"include": True}})
+             {"model": model, "messages": msgs, "max_tokens": args.max_tokens, "usage": {"include": True}})
     u = r.get("usage") or {}
-    log({"agent": "openrouter", "model": args.model, "prompt_chars": len(prompt), "in_tokens": u.get("prompt_tokens"),
+    log({"agent": "openrouter", "model": model, "prompt_chars": len(prompt), "in_tokens": u.get("prompt_tokens"),
          "out_tokens": u.get("completion_tokens"), "cost_usd": u.get("cost"), "secs": round(time.time() - t0, 1)})
     print(clip(r["choices"][0]["message"]["content"] or ""))
 
@@ -142,30 +201,57 @@ def work_dir(raw: str) -> Path:
     return d
 
 
+def build_code_command(agent: str, exe: str, d: Path, rules_prompt: str, model: str = "", timeout: int = 1800) -> tuple[list[str], str | None, str]:
+    if agent == "codex":
+        return ([exe, "exec", "--sandbox", "workspace-write", "--cd", str(d), "--skip-git-repo-check", "-"],
+                rules_prompt, model or "default")
+    if agent == "opencode":
+        chosen = model or routing.role_target("shell").removeprefix("opencode:") or "deepseek/deepseek-flash"
+        chosen = {"deepseek/deepseek-chat": "deepseek/deepseek-flash", "deepseek/deepseek-reasoner": "deepseek/deepseek-v4-pro"}.get(chosen, chosen)
+        return ([exe, "run", "--standalone", "-m", chosen, "--title", "ai2-delegate", rules_prompt], "", chosen)
+    if agent == "agy":
+        chosen = model or routing.role_target("agy_model") or "gemini-4-hydrogen-high"
+        cmd = [exe, "--sandbox", "--mode", "plan", "--disable-slash-commands", "--print-timeout", f"{timeout}s", "--output-format", "text"]
+        if chosen:
+            cmd += ["--model", chosen]
+        cmd += ["-p", rules_prompt]
+        return (cmd, None, chosen)
+    raise ValueError(f"unknown agent: {agent}")
+
+
 def run_code_agent(args, agent: str) -> None:
     d, prompt, t0 = work_dir(args.dir), read_prompt(), time.time()
     rules = ("Work only inside the current directory. Do not touch network shares, credentials, farm controls, "
              "SSH or other directories. Do not run Houdini, renders or Deadline jobs. Never delete files outside "
              "this directory. Finish with a short list of files changed and anything left undone.\n\n")
-    if agent == "codex":
-        exe = shutil.which("codex") or sys.exit("codex not found")
-        cmd = [exe, "exec", "--sandbox", "workspace-write", "--cd", str(d), "--skip-git-repo-check", "-"]
-        stdin = rules + prompt
-    else:
-        exe = shutil.which("opencode") or sys.exit("opencode not found")
-        cmd = [exe, "run", "-m", args.model or "deepseek/deepseek-chat", "--title", "ai2-delegate", rules + prompt]
-        stdin = ""
+    finders = {"codex": lambda: shutil.which("codex"), "opencode": _find_opencode, "agy": _find_agy}
+    exe = finders[agent]() or sys.exit(f"{agent} not found")
     timeout = int(cfg()["delegate_code_timeout_s"])
+    cmd, stdin_data, used_model = build_code_command(agent, exe, d, rules + prompt, args.model, timeout)
+    run_kw: dict = {"cwd": str(d), "capture_output": True, "text": True, "encoding": "utf-8", "errors": "replace",
+                    "timeout": timeout, "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+    if stdin_data is None:
+        run_kw["stdin"] = subprocess.DEVNULL
+    else:
+        run_kw["input"] = stdin_data
     try:
-        p = subprocess.run(cmd, cwd=str(d), input=stdin, capture_output=True, text=True, encoding="utf-8",
-                           errors="replace", timeout=timeout, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        p = subprocess.run(cmd, **run_kw)
         rc, out = p.returncode, (p.stdout or "") + ("\n[stderr]\n" + p.stderr[-3000:] if p.stderr.strip() else "")
     except subprocess.TimeoutExpired as e:
         rc, out = -1, f"timed out after {timeout}s\n" + str(e.stdout or "")[-4000:]
-    log({"agent": agent, "model": args.model or ("default" if agent == "codex" else "deepseek/deepseek-chat"),
-         "dir": str(d), "prompt_chars": len(prompt), "rc": rc, "secs": round(time.time() - t0, 1)})
+    log({"agent": agent, "model": used_model, "dir": str(d), "prompt_chars": len(prompt), "rc": rc,
+         "secs": round(time.time() - t0, 1)})
     print(f"[{agent} exit {rc} in {d}]")
     print(clip(out))
+
+
+def run_route(args) -> None:
+    table = dict(routing.DEFAULTS)
+    table.update(routing.load_routing())
+    if getattr(args, "role", ""):
+        print(routing.role_target(args.role))
+    else:
+        print(json.dumps(table, indent=2))
 
 
 def run_usage(_args) -> None:
@@ -188,17 +274,20 @@ def main() -> None:
     d.add_argument("--system", default="")
     d.add_argument("--max-tokens", type=int, default=4000)
     o = sub.add_parser("openrouter")
-    o.add_argument("--model", required=True)
+    o.add_argument("--model", default="")
     o.add_argument("--system", default="")
     o.add_argument("--max-tokens", type=int, default=4000)
-    for name in ("codex", "opencode"):
+    for name in ("codex", "opencode", "agy"):
         c = sub.add_parser(name)
         c.add_argument("--dir", required=True)
         c.add_argument("--model", default="")
+    rt = sub.add_parser("route")
+    rt.add_argument("role", nargs="?", default="")
     sub.add_parser("usage")
     args = ap.parse_args()
-    {"deepseek": run_deepseek, "openrouter": run_openrouter, "usage": run_usage,
-     "codex": lambda a: run_code_agent(a, "codex"), "opencode": lambda a: run_code_agent(a, "opencode")}[args.cmd](args)
+    {"deepseek": run_deepseek, "openrouter": run_openrouter, "usage": run_usage, "route": run_route,
+     "codex": lambda a: run_code_agent(a, "codex"), "opencode": lambda a: run_code_agent(a, "opencode"),
+     "agy": lambda a: run_code_agent(a, "agy")}[args.cmd](args)
 
 
 if __name__ == "__main__":
