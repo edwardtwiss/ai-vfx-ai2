@@ -14,11 +14,12 @@ import shutil
 import subprocess
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 RUN_LOG = ROOT / "data" / "claude_runs.jsonl"
+PAUSE_FILE = ROOT / "data" / "claude_paused_until.txt"
 AGY_RUN_LOG = ROOT / "data" / "agy_runs.jsonl"
 WORK_ROOT = Path(r"C:\AI-VFX\work")
 CLAUDE_DIR = WORK_ROOT / "claude"
@@ -33,6 +34,12 @@ DEFAULTS = {
     "claude_model": "sonnet",          # everyday escalations
     "claude_deep_model": "opus",       # effort="deep" only
     "claude_daily_runs_limit": 10,
+    # Weekly budget for headless Claude, counted from the Pro plan's weekly reset (Friday 06:00 UTC =
+    # 7 PM NZDT / 6 PM NZST). Past Pro's weekly limit, Claude silently bills usage credits, so stay well under it.
+    "claude_weekly_runs_limit": 25,
+    "claude_weekly_api_equiv_usd_limit": 10.0,
+    "claude_week_reset_weekday": 4,     # Monday=0 ... Friday=4 (UTC)
+    "claude_week_reset_hour_utc": 6,
     "claude_timeout_s": 1800,
     "claude_max_turns": 40,
     "agy_escalation_enabled": True,
@@ -128,6 +135,75 @@ def _today_runs() -> int:
         return 0
 
 
+def last_reset(c: dict, now: datetime | None = None) -> datetime:
+    """Most recent weekly-limit reset at or before now (UTC)."""
+    now = now or datetime.now(timezone.utc)
+    day, hour = int(c["claude_week_reset_weekday"]), int(c["claude_week_reset_hour_utc"])
+    base = now.replace(hour=hour, minute=0, second=0, microsecond=0) - timedelta(days=(now.weekday() - day) % 7)
+    return base if base <= now else base - timedelta(days=7)
+
+
+def next_reset(c: dict, now: datetime | None = None) -> datetime:
+    return last_reset(c, now) + timedelta(days=7)
+
+
+def _week_usage(c: dict, now: datetime | None = None) -> tuple[int, float]:
+    """(runs, api-equivalent USD) logged since the last weekly reset."""
+    since = last_reset(c, now)
+    runs, usd = 0, 0.0
+    try:
+        lines = RUN_LOG.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return 0, 0.0
+    for line in lines:
+        try:
+            r = json.loads(line)
+            at = datetime.fromisoformat(str(r["at"]))
+        except (ValueError, KeyError, TypeError):
+            continue
+        if at >= since:
+            runs += 1
+            usd += float(r.get("api_equiv_usd") or 0)
+    return runs, round(usd, 4)
+
+
+def paused_until(now: datetime | None = None) -> datetime | None:
+    now = now or datetime.now(timezone.utc)
+    try:
+        until = datetime.fromisoformat(PAUSE_FILE.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+    return until if until > now else None
+
+
+def pause(c: dict, until: datetime | None = None) -> datetime:
+    """Stop headless Claude until the given time (default: the next weekly reset)."""
+    until = until or next_reset(c)
+    PAUSE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    PAUSE_FILE.write_text(until.isoformat(timespec="seconds"), encoding="utf-8")
+    return until
+
+
+def resume() -> None:
+    try:
+        PAUSE_FILE.write_text("", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def budget_block(c: dict, now: datetime | None = None) -> str | None:
+    """Reason headless Claude must not run now, or None. Keeps AI2 off paid usage credits."""
+    until = paused_until(now)
+    if until:
+        return (f"Claude is paused until {until.isoformat(timespec='minutes')} UTC (weekly reset) to avoid paid "
+                "usage credits. Answer with ask_agy or DeepSeek instead and tell the user it can go to Claude after the reset.")
+    runs, usd = _week_usage(c, now)
+    if runs >= int(c["claude_weekly_runs_limit"]) or usd >= float(c["claude_weekly_api_equiv_usd_limit"]):
+        return (f"AI2's weekly Claude budget is used ({runs} runs, ~${usd:.2f} API-equivalent since the Friday reset). "
+                "Answer with ask_agy or DeepSeek instead and tell the user Claude is available again after the reset.")
+    return None
+
+
 def _log(record: dict) -> None:
     RUN_LOG.parent.mkdir(parents=True, exist_ok=True)
     with RUN_LOG.open("a", encoding="utf-8") as f:
@@ -146,6 +222,9 @@ def ask_claude(brief: str, user_text: str, cfg: dict, effort: str = "normal", ru
     c = config(cfg)
     if not c["claude_escalation_enabled"]:
         return {"ok": False, "text": "Claude escalation is turned off in AI2's config.", "model": ""}
+    blocked = budget_block(c)
+    if blocked:
+        return {"ok": False, "model": "", "text": blocked}
     limit = int(c["claude_daily_runs_limit"])
     if _today_runs() >= limit:
         return {"ok": False, "model": "", "text": f"Claude has already been used {limit} times today (the AI2 cap). "
@@ -259,3 +338,26 @@ def ask_agy(brief: str, user_text: str, cfg: dict, mode: str = "plan", runner=su
         return {"ok": True, "model": model, "text": text}
     finally:
         _agy_lock.release()
+
+
+if __name__ == "__main__":
+    import sys
+    _c = config({})
+    try:
+        _c = config(json.loads((ROOT / "config.json").read_text(encoding="utf-8-sig")))
+    except (OSError, ValueError):
+        pass
+    _cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if _cmd == "pause":
+        print(f"Headless Claude paused until {pause(_c).isoformat(timespec='minutes')} UTC")
+    elif _cmd == "resume":
+        resume()
+        print("Headless Claude resumed")
+    else:
+        _runs, _usd = _week_usage(_c)
+        print(json.dumps({"week_started_utc": last_reset(_c).isoformat(timespec="minutes"),
+                          "next_reset_utc": next_reset(_c).isoformat(timespec="minutes"),
+                          "runs": _runs, "runs_limit": _c["claude_weekly_runs_limit"],
+                          "api_equiv_usd": _usd, "api_equiv_usd_limit": _c["claude_weekly_api_equiv_usd_limit"],
+                          "paused_until": (paused_until() or None) and paused_until().isoformat(timespec="minutes"),
+                          "blocked": budget_block(_c)}, indent=1))
